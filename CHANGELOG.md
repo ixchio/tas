@@ -10,12 +10,20 @@ All notable changes to TAS (Telegram as Storage) will be documented in this file
 - **`tas history [path]`** — shows old versions. `tas history off` stops keeping them and `tas history clear` forgets them.
 - **History in the recovery manifest** — `tas index rebuild` brings old versions back as well. If they do not all fit, the oldest are left out first and `tas doctor` says so.
 
+### Added — A look of its own
+- **Seals** — every file is shown with a small coloured mark drawn from its SHA-256, so a changed file looks different in `tas list`, `tas history`, `tas verify`, and everywhere else. Each vault has a larger seal of its own.
+- **Upload and download line** — the file name turns into noise as it is encrypted and sent, and back into the name on the way down. Nothing moves when the output is not a terminal.
+- **Plain `tas`** — shows the vault, the newest files, and what to type next, instead of the help text.
+- **Shorter `tas init`** — three steps, and the bot token is checked before the password is asked.
+
 ### Changed
 - **Old versions are kept by default** — overwriting a file, or deleting it through a mount, no longer deletes its Telegram messages. `tas delete --hard` erases a file with its old versions.
 - **Refused deletions are reported** — Telegram does not let bots delete messages older than 48 hours. TAS used to ignore that silently.
+- **Output text is different** — scripts that read it should use `--json`, which did not change. Errors go to stderr now. `NO_COLOR` is respected.
 
 ### Fixed
 - **Failed rename onto an existing file** — if the recovery manifest could not be updated, the overwritten file was lost. Both files are now put back.
+- **File names cannot control the terminal** — escape codes in a stored file name are no longer printed as they are.
 
 ## [3.2.0] - 2027-01-01
 

@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-158%20passing-success" alt="158 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-164%20passing-success" alt="164 Tests Passing">
 </p>
 
 <p align="center">
@@ -43,6 +43,14 @@
 TAS is a local-first CLI for moving encrypted file blobs through your own Telegram bots. Its SQLite index lives on your machine; content is encrypted before upload; completed mutations publish an encrypted recovery manifest you can use to rebuild the index.
 
 > **Operating boundary.** TAS is not unlimited storage, a backup guarantee, or a Telegram-supported cloud drive. Telegram provides no TAS quota, retention SLA, recovery service, or account guarantee. Its [Bot Developer Terms](https://telegram.org/tos/bot-developers) also restrict external apps that diverge into cloud-storage use cases. Use TAS only for data that already has an independent backup.
+
+---
+
+## What It Looks Like
+
+![tas push, tas and tas history in a terminal](docs/terminal.png)
+
+The mark beside each file is its **seal**, drawn from the SHA-256 of its contents. The same bytes give the same seal; change the file and the seal changes with it. Your vault has a larger one of its own, made during `tas init`. While a file uploads, its name turns into noise, because that is all Telegram gets to see.
 
 ---
 

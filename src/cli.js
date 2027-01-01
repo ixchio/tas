@@ -6,9 +6,6 @@
  */
 
 import { Command } from 'commander';
-import chalk from 'chalk';
-import ora from 'ora';
-import inquirer from 'inquirer';
 import { TelegramClient } from './telegram/client.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
 import { Encryptor } from './crypto/encryption.js';
@@ -16,9 +13,12 @@ import { Compressor } from './utils/compression.js';
 import { FileIndex } from './db/index.js';
 import { processFile, retrieveFile } from './index.js';
 import { backupRemoteManifest, downloadRemoteManifest } from './manifest.js';
-import { printBanner, LOGO, TAGLINE, VERSION } from './utils/branding.js';
+import * as ui from './utils/ui.js';
+import { VERSION } from './utils/branding.js';
 import {
-    getPassword,
+    ask,
+    askSecret,
+    confirm,
     verifyPassword,
     loadConfig,
     requireConfig,
@@ -51,7 +51,7 @@ function normalizeBotId(value) {
 
 function warnIfMultiBot(config) {
     if ((config.bots || []).filter(bot => bot.enabled !== false).length > 1) {
-        console.log(chalk.yellow(`⚠ ${MULTI_BOT_WARNING}\n`));
+        ui.warn(MULTI_BOT_WARNING);
     }
 }
 
@@ -88,12 +88,14 @@ function normalizeBotApiUrl(value) {
 
 // Global error handlers — prevent silent crashes
 process.on('unhandledRejection', (reason) => {
-    console.error(chalk.red('\n✗ Unhandled error:'), reason?.message || reason);
+    ui.stopLive();
+    ui.fail(String(reason?.message || reason));
     process.exit(1);
 });
 
 process.on('uncaughtException', (err) => {
-    console.error(chalk.red('\n✗ Fatal error:'), err.message);
+    ui.stopLive();
+    ui.fail(err.message);
     process.exit(1);
 });
 
@@ -101,14 +103,52 @@ const program = new Command();
 
 program
     .name('tas')
-    .description(chalk.cyan('📦 TAS') + chalk.dim(' - Experimental encrypted storage over Telegram'))
+    .description('Encrypted file storage in your own Telegram chat (experimental)')
     .version(VERSION)
-    .hook('preAction', (thisCommand) => {
-        // Show banner for main commands
-        if (['init', 'status'].includes(thisCommand.args[0])) {
-            printBanner();
-        }
-    });
+    .action(showHome);
+
+const validToken = input => input.includes(':') || 'That is not a bot token. It looks like 123456:ABC-DEF...';
+const shortHash = hash => hash.slice(0, 12);
+const bytesOf = (records, key = 'original_size') => records.reduce((sum, record) => sum + record[key], 0);
+const storedAt = record => ui.when(fromIndexTime(record.since || record.created_at));
+/** Least width of the name column for rows that are printed one by one. */
+const nameWidth = names => Math.min(44, Math.max(0, ...names.map(name => ui.width(ui.clean(name)))));
+
+/** What plain `tas` shows: the vault, the newest files, and what to type next. */
+function showHome() {
+    const config = loadConfig(DATA_DIR);
+    if (!config) {
+        ui.header('tas', [
+            ui.strong(`tas ${VERSION}`),
+            'Your files, encrypted on this computer,',
+            'kept in your own Telegram chat.'
+        ]);
+        ui.commands([['tas init', 'set it up, takes about two minutes'], ['tas --help', 'every command']]);
+        ui.print();
+        return;
+    }
+    const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+    db.init();
+    const files = db.listAll().sort((a, b) => fromIndexTime(b.since || b.created_at) - fromIndexTime(a.since || a.created_at));
+    db.close();
+    ui.header(ui.crestId(config), [
+        ui.strong(files.length > 0 ? `${ui.count(files.length, 'file')}, ${ui.bytes(bytesOf(files))}` : 'Empty vault'),
+        `in @${getBotEntries(config)[0]?.username || 'your bot'} on Telegram`,
+        '',
+        ui.faint(`tas ${VERSION}`)
+    ]);
+    if (files.length > 0) {
+        ui.files(files.slice(0, 5), file => [storedAt(file)]);
+        ui.print();
+    }
+    ui.commands([
+        ['tas push <file>', 'store a file'],
+        ['tas mount <folder>', 'open the vault as a folder'],
+        ['tas history', 'what changed, and how to get it back'],
+        ['tas --help', 'every command']
+    ]);
+    ui.print();
+}
 
 // ============== INIT COMMAND ==============
 program
@@ -119,8 +159,6 @@ program
     .option('--api-url <url>', 'Trusted local Bot API server URL')
     .option('-p, --password <password>', 'Encryption password (non-interactive / CI mode, or TAS_PASSWORD env)')
     .action(async (options) => {
-        console.log(chalk.cyan('\n🚀 Initializing Telegram as Storage...\n'));
-
         // Ensure data directory exists
         if (!fs.existsSync(DATA_DIR)) {
             fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -139,97 +177,56 @@ program
         const previousConfigPath = path.join(DATA_DIR, 'config.json');
         const replacesConfig = fs.existsSync(previousConfigPath);
         if (replacesConfig && !nonInteractive) {
-            console.log(chalk.yellow('⚠ TAS is already set up here. Running init again replaces the whole config, including every bot in the pool.'));
-            console.log(chalk.dim('   Connection problem? Run `tas doctor`. New token for the same bot? Run `tas bot set-token`.\n'));
-            const { replace } = await inquirer.prompt([{
-                type: 'confirm',
-                name: 'replace',
-                message: 'Replace the current config?',
-                default: false
-            }]);
-            if (!replace) return;
+            ui.warn('TAS is already set up here. Running init again replaces the whole config, including every bot in the pool.');
+            ui.note('Connection problem? Run `tas doctor`. New token for the same bot? Run `tas bot set-token`.');
+            if (!await confirm('Replace the current config?')) return;
         }
 
-        if (!nonInteractive) {
-            // Get bot token
-            console.log(chalk.yellow('📱 First, create a Telegram bot:'));
-            console.log(chalk.dim('   1. Open Telegram and message @BotFather'));
-            console.log(chalk.dim('   2. Send /newbot and follow the prompts'));
-            console.log(chalk.dim('   3. Copy the bot token\n'));
-            console.log(chalk.dim('   Tip: `tas init --token <token> --chat <id> --password <pw>` skips all prompts (CI/Docker).\n'));
-
-            if (!token) {
-                const answer = await inquirer.prompt([
-                    {
-                        type: 'password',
-                        name: 'token',
-                        message: 'Enter your Telegram bot token:',
-                        mask: '*',
-                        validate: (input) => input.includes(':') || 'Invalid token format (should contain :)'
-                    }
-                ]);
-                token = answer.token;
-            }
-
-            // Get encryption password
-            if (!password) {
-                const answer = await inquirer.prompt([
-                    {
-                        type: 'password',
-                        name: 'password',
-                        message: 'Set your encryption password (used for all files):',
-                        mask: '*',
-                        validate: (input) => input.length >= 8 || 'Password must be at least 8 characters'
-                    }
-                ]);
-                password = answer.password;
-
-                const { confirmPassword } = await inquirer.prompt([
-                    {
-                        type: 'password',
-                        name: 'confirmPassword',
-                        message: 'Confirm password:',
-                        mask: '*',
-                        validate: (input) => input === password || 'Passwords do not match'
-                    }
-                ]);
-            }
-        }
-
-        if (!token || !token.includes(':')) {
-            console.error(chalk.red('✗ Invalid bot token (should contain :)'));
+        const refuse = reason => {
+            ui.fail(reason);
             process.exit(1);
-        }
-        if (!password || password.length < 8) {
-            console.error(chalk.red('✗ Password must be at least 8 characters'));
-            process.exit(1);
-        }
+        };
+        if (token && !token.includes(':')) refuse('Invalid bot token (should contain :)');
+        if (password && password.length < 8) refuse('Password must be at least 8 characters');
 
-        // Initialize encryption
-        const encryptor = new Encryptor(password);
+        const crest = ui.newCrestId();
+        ui.header(crest, [
+            ui.strong(`tas ${VERSION}`),
+            'Your files, encrypted on this computer,',
+            'kept in your own Telegram chat.',
+            ui.faint('The mark on the left is your vault\'s own seal.')
+        ]);
 
-        // Initialize Telegram
-        const spinner = ora('Connecting to Telegram...').start();
-        const client = new TelegramClient(DATA_DIR);
-
+        let live = null;
         try {
+            if (!token) {
+                ui.step(1, 'Make a bot', 'In Telegram, open @BotFather, send /newbot and copy the token it gives you.');
+                token = (await askSecret('Bot token', validToken)).trim();
+            }
+            live = new ui.Live('Telegram').update('connecting');
+            const client = new TelegramClient(DATA_DIR);
             const botInfo = await client.initialize(token, customApiUrl);
-            spinner.succeed(`Connected as @${botInfo.username}`);
+            live.stop();
+            ui.done(`Connected to @${botInfo.username}`);
+
+            if (!password) {
+                ui.step(2, 'Choose a password', 'It encrypts every file before it leaves this computer. Nobody can reset it, so keep it somewhere safe.');
+                password = await askSecret('Password', input => input.length >= 8 || 'At least 8 characters');
+                await askSecret('Once more', input => input === password || 'The two passwords are different');
+            }
+            const encryptor = new Encryptor(password);
 
             let userInfo;
             if (presetChatId) {
                 // Non-interactive: trust the provided chat ID (CI/Docker)
                 client.setChatId(presetChatId);
                 userInfo = { chatId: presetChatId, username: undefined, firstName: 'ci-user' };
-                spinner.succeed(`Using chat ID ${presetChatId} (non-interactive)`);
             } else {
-                // Wait for user to message the bot
-                console.log(chalk.yellow(`\n📩 Now message your bot @${botInfo.username} on Telegram`));
-                console.log(chalk.dim('   (Just send any message to link your account)\n'));
-
-                spinner.start('Waiting for your message...');
+                ui.step(3, 'Say hi to your bot', `Open t.me/${botInfo.username} and send it any message. That chat becomes your vault.`);
+                live = new ui.Live(`@${botInfo.username}`).update('waiting for your message');
                 userInfo = await client.waitForChatId(120000);
-                spinner.succeed(`Linked to ${userInfo.firstName} (@${userInfo.username})`);
+                live.stop();
+                ui.done(`Linked to ${userInfo.firstName}${userInfo.username ? ` (@${userInfo.username})` : ''}`);
             }
 
             // Save config (bot token encrypted with user's password)
@@ -240,7 +237,7 @@ program
                 const backupPath = `${previousConfigPath}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
                 fs.copyFileSync(previousConfigPath, backupPath);
                 fs.chmodSync(backupPath, 0o600);
-                console.log(chalk.dim(`  Previous config kept at ${backupPath}`));
+                ui.note(`Previous config kept at ${backupPath}`);
             }
             saveConfig(DATA_DIR, {
                 bots: [{
@@ -255,16 +252,16 @@ program
                 passwordHash: encryptor.getPasswordHash(),
                 username: userInfo.username,
                 createdAt: new Date().toISOString(),
+                crest,
                 configVersion: 3,
                 // Someone who turned history off must not get it back by re-running init.
                 ...(keepHistory ? {} : { history: false })
             });
 
             // Initialize database
-            spinner.start('Initializing local index...');
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
             db.init();
-            spinner.succeed('Local index ready');
+            db.close();
 
             // Send welcome message
             await client.bot.sendMessage(userInfo.chatId,
@@ -275,11 +272,22 @@ program
                 { parse_mode: 'Markdown' }
             );
 
-            console.log(chalk.yellow('\n⚠ TAS is experimental, Telegram provides no durability/account guarantee, and current Bot Developer Terms may restrict cloud-storage use. Keep an independent backup.'));
-            console.log(chalk.cyan('\n🎉 TAS is ready! Use `tas push <file>` to upload files.\n'));
+            ui.print();
+            ui.warn('TAS is experimental. Telegram gives no guarantee for your files or account, and its current Bot Developer Terms may restrict cloud-storage use. Keep an independent backup.');
+            ui.print();
+            ui.say('Your vault is ready.');
+            ui.print();
+            ui.commands([
+                ['tas push <file>', 'store your first file'],
+                ['tas mount <folder>', 'use the vault as a normal folder'],
+                ['tas sync add <folder>', 'keep a folder backed up by itself']
+            ]);
+            ui.print();
+            if (!nonInteractive) ui.note('For servers, `tas init --token <token> --chat <id> --password <pw>` asks nothing.');
 
         } catch (err) {
-            spinner.fail(`Telegram initialization failed: ${err.message}`);
+            live?.stop();
+            ui.fail(`Setup failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -301,16 +309,18 @@ botCmd
             db.init();
         } catch { /* an empty vault may not have a database yet */ }
 
-        console.log(chalk.cyan(`\n🤖 Telegram Bot Pool (${bots.length})\n`));
-        for (const bot of bots) {
-            const chunks = db ? db.countChunksByBot(bot.id) : 0;
-            const pendingChunks = db ? db.countPendingChunksByBot(bot.id) : 0;
-            const state = bot.enabled === false ? chalk.yellow('disabled') : chalk.green('enabled');
-            const username = bot.username ? `@${String(bot.username).replace(/^@/, '')}` : 'username unknown';
-            console.log(`  ${chalk.blue(bot.id.padEnd(16))} ${state}  ${username}  chat=${bot.chatId}  chunks=${chunks}  pending=${pendingChunks}`);
-        }
+        ui.title(ui.count(bots.length, 'bot'));
+        ui.table(bots.map(bot => [
+            bot.id,
+            bot.username ? `@${String(bot.username).replace(/^@/, '')}` : 'username unknown',
+            bot.enabled === false ? 'disabled' : 'enabled',
+            `chat ${bot.chatId}`,
+            ui.count(db ? db.countChunksByBot(bot.id) : 0, 'chunk'),
+            `${db ? db.countPendingChunksByBot(bot.id) : 0} pending`
+        ]));
+        ui.print();
         db?.close();
-        console.log(chalk.dim('\nDisabled bots remain configured so TAS can read their existing chunks.\n'));
+        ui.note('Disabled bots remain configured so TAS can read their existing chunks.');
     });
 
 botCmd
@@ -325,29 +335,17 @@ botCmd
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
 
-        console.log(chalk.yellow(`\n⚠ ${MULTI_BOT_WARNING}\n`));
+        ui.warn(MULTI_BOT_WARNING);
         if (!options.acceptRisk) {
             if (!process.stdin.isTTY) {
                 throw new Error('Non-interactive bot add requires --accept-risk');
             }
-            const { accepted } = await inquirer.prompt([{
-                type: 'confirm',
-                name: 'accepted',
-                message: 'I understand and still want to add another bot',
-                default: false
-            }]);
-            if (!accepted) return;
+            if (!await confirm('I understand and still want to add another bot')) return;
         }
 
         let token = options.token;
         if (!token) {
-            ({ token } = await inquirer.prompt([{
-                type: 'password',
-                name: 'token',
-                message: 'Enter the additional Telegram bot token:',
-                mask: '*',
-                validate: input => input.includes(':') || 'Invalid token format (should contain :)'
-            }]));
+            token = (await askSecret('Token of the new bot', validToken)).trim();
         }
         if (!token || !token.includes(':')) throw new Error('Invalid bot token (should contain :)');
         if (resolveConfig(rawConfig, password).bots.some(bot => bot.botToken === token)) {
@@ -358,8 +356,10 @@ botCmd
         const info = await client.initialize(token);
         let chatId = options.chat;
         if (!chatId) {
-            console.log(chalk.yellow(`\n📩 Send any message to @${info.username} to select its storage chat.`));
+            ui.say(`Open t.me/${info.username} and send it any message. That chat will store its chunks.`);
+            const live = new ui.Live(`@${info.username}`).update('waiting for your message');
             ({ chatId } = await client.waitForChatId(120000));
+            live.stop();
         }
         client.setChatId(chatId);
 
@@ -386,7 +386,7 @@ botCmd
             '_Do not delete TAS chunk messages in this chat._',
             { parse_mode: 'Markdown' }
         );
-        console.log(chalk.green(`\n✓ Added @${info.username} as bot ID "${id}"\n`));
+        ui.done(`Added @${info.username} as bot ID "${id}"`);
     });
 
 async function setBotEnabled(id, enabled, options) {
@@ -400,8 +400,8 @@ async function setBotEnabled(id, enabled, options) {
     }
     bot.enabled = enabled;
     saveConfig(DATA_DIR, config);
-    console.log(chalk.green(`✓ ${enabled ? 'Enabled' : 'Disabled'} bot "${id}"`));
-    if (!enabled) console.log(chalk.dim('  Existing chunks remain readable through this bot.'));
+    ui.done(`${enabled ? 'Enabled' : 'Disabled'} bot "${id}"`);
+    if (!enabled) ui.note('Existing chunks remain readable through this bot.');
 }
 
 botCmd
@@ -417,13 +417,7 @@ botCmd
 
         let token = options.token;
         if (!token) {
-            ({ token } = await inquirer.prompt([{
-                type: 'password',
-                name: 'token',
-                message: `Enter the new token for "${id}":`,
-                mask: '*',
-                validate: input => input.includes(':') || 'Invalid token format (should contain :)'
-            }]));
+            token = await askSecret(`New token for "${id}"`, validToken);
         }
         token = token.trim();
         if (!token.includes(':')) throw new Error('Invalid token format (should contain :)');
@@ -445,8 +439,8 @@ botCmd
         delete bot.botToken;
         bot.username = info.username;
         saveConfig(DATA_DIR, config);
-        console.log(chalk.green(`✓ Saved the new token for "${id}" (@${info.username})`));
-        console.log(chalk.dim('  Restart a running `tas sync` or `tas mount` so it uses the new token.'));
+        ui.done(`Saved the new token for "${id}" (@${info.username})`);
+        ui.note('Restart a running `tas sync` or `tas mount` so it uses the new token.');
     });
 
 botCmd
@@ -490,7 +484,7 @@ botCmd
         config.bots.splice(index, 1);
         if (!config.bots.some(bot => bot.enabled !== false)) config.bots[0].enabled = true;
         saveConfig(DATA_DIR, config);
-        console.log(chalk.green(`✓ Removed unused bot "${id}"`));
+        ui.done(`Removed unused bot "${id}"`);
     });
 
 botCmd
@@ -512,7 +506,7 @@ botCmd
         if (options.clear) {
             delete bot.customApiUrl;
             saveConfig(DATA_DIR, config);
-            console.log(chalk.green(`✓ Bot API endpoint cleared for "${bot.id}"`));
+            ui.done(`Bot API endpoint cleared for "${bot.id}"`);
             return;
         }
 
@@ -524,7 +518,7 @@ botCmd
 
         bot.customApiUrl = customApiUrl;
         saveConfig(DATA_DIR, config);
-        console.log(chalk.green(`✓ Local Bot API endpoint saved for "${bot.id}" (@${info.username})`));
+        ui.done(`Local Bot API endpoint saved for "${bot.id}" (@${info.username})`);
     });
 
 // ============== REMOTE INDEX RECOVERY ==============
@@ -542,7 +536,7 @@ indexCmd
         const config = resolveConfig(rawConfig, password);
         const pool = new TelegramPool(DATA_DIR, config.bots);
         const manifest = await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: pool });
-        console.log(chalk.green(`✓ Encrypted recovery manifest published (${manifest.files} files, ${manifest.chunks} chunks)`));
+        ui.done(`Encrypted recovery manifest published (${manifest.files} files, ${manifest.chunks} chunks)`);
     });
 
 indexCmd
@@ -556,9 +550,10 @@ indexCmd
         const config = resolveConfig(rawConfig, password);
         const pool = new TelegramPool(DATA_DIR, config.bots);
 
-        const spinner = ora('Downloading and authenticating remote manifest...').start();
+        const live = new ui.Live('Recovery manifest', { direction: 'open' }).update('downloading and checking');
         const manifest = await downloadRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: pool });
-        spinner.succeed(`Authenticated manifest: ${manifest.files.length} files, ${manifest.chunks.length} chunks`);
+        live.stop();
+        ui.done(`Recovery manifest is genuine: ${ui.count(manifest.files.length, 'file')}, ${ui.count(manifest.chunks.length, 'chunk')}`);
 
         const dbPath = path.join(DATA_DIR, 'index.db');
         let currentCount = 0;
@@ -570,13 +565,7 @@ indexCmd
         }
         if (currentCount > 0 && !options.force) {
             if (!process.stdin.isTTY) throw new Error('Refusing to replace a non-empty index without --force');
-            const { confirmed } = await inquirer.prompt([{
-                type: 'confirm',
-                name: 'confirmed',
-                message: `Replace the current ${currentCount}-file index with the remote recovery point?`,
-                default: false
-            }]);
-            if (!confirmed) return;
+            if (!await confirm(`Replace the current ${currentCount}-file index with the remote recovery point?`)) return;
         }
 
         let backupPath = null;
@@ -596,8 +585,8 @@ indexCmd
         rebuilt.close();
         if (integrity !== 'ok') throw new Error(`SQLite integrity check failed after rebuild: ${integrity}`);
 
-        console.log(chalk.green(`✓ Rebuilt index with ${manifest.files.length} files`));
-        if (backupPath) console.log(chalk.dim(`  Previous index backup: ${backupPath}`));
+        ui.done(`Rebuilt index with ${manifest.files.length} files`);
+        if (backupPath) ui.note(`Previous index backup: ${backupPath}`);
     });
 
 indexCmd
@@ -613,32 +602,32 @@ indexCmd
         const partial = incomplete.filter(file => file.actual_chunks > 0);
 
         if (incomplete.length === 0) {
-            console.log(chalk.green('\n✓ Index has no incomplete file records\n'));
+            ui.done('Index has no incomplete file records');
             db.close();
             return;
         }
 
-        console.log(chalk.yellow(`\n⚠ ${incomplete.length} incomplete file record(s) found\n`));
+        ui.warn(`${incomplete.length} incomplete file record(s) found`);
         if (zeroChunk.length > 0) {
-            console.log(chalk.yellow(`  ${zeroChunk.length} record(s) have no chunk metadata and are hidden from mounts`));
+            ui.say(`${zeroChunk.length} record(s) have no chunk metadata and are hidden from mounts`);
             for (const file of zeroChunk.slice(0, 20)) {
-                console.log(chalk.dim(`    ${file.filename}`));
+                ui.note(`  ${file.filename}`);
             }
-            if (zeroChunk.length > 20) console.log(chalk.dim(`    … and ${zeroChunk.length - 20} more`));
+            if (zeroChunk.length > 20) ui.note(`… and ${zeroChunk.length - 20} more`);
         }
         if (partial.length > 0) {
-            console.log(chalk.yellow(`  ${partial.length} record(s) have only some expected chunks`));
-            console.log(chalk.dim('    Leave these intact for manual recovery or a remote index rebuild'));
+            ui.say(`${partial.length} record(s) have only some expected chunks`);
+            ui.note('Leave these intact for manual recovery or a remote index rebuild');
         }
 
         if (!options.removeZeroChunk) {
-            console.log(chalk.dim('\nRun `tas index repair --remove-zero-chunk` to remove only records with no Telegram chunk metadata\n'));
+            ui.note('Run `tas index repair --remove-zero-chunk` to remove only records with no Telegram chunk metadata');
             db.close();
             return;
         }
 
         if (zeroChunk.length === 0) {
-            console.log(chalk.dim('\nNo zero-chunk records to remove\n'));
+            ui.note('No zero-chunk records to remove');
             db.close();
             return;
         }
@@ -649,12 +638,7 @@ indexCmd
                 db.close();
                 throw new Error('Non-interactive repair requires --yes');
             }
-            ({ confirmed } = await inquirer.prompt([{
-                type: 'confirm',
-                name: 'confirmed',
-                message: `Remove ${zeroChunk.length} local record(s) with no chunk metadata?`,
-                default: false
-            }]));
+            confirmed = await confirm(`Remove ${zeroChunk.length} local record(s) with no chunk metadata?`);
         }
 
         if (confirmed) {
@@ -662,7 +646,7 @@ indexCmd
                 for (const file of records) db.deleteFileCascade(file.id);
             });
             remove(zeroChunk);
-            console.log(chalk.green(`\n✓ Removed ${zeroChunk.length} zero-chunk index record(s)\n`));
+            ui.done(`Removed ${zeroChunk.length} zero-chunk index record(s)`);
         }
         db.close();
     });
@@ -675,7 +659,7 @@ program
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (files, options) => {
         if (files.length > 1 && options.name) {
-            console.error(chalk.red('✗ --name can only be used with a single file'));
+            ui.fail('--name can only be used with a single file');
             process.exit(1);
         }
 
@@ -688,27 +672,18 @@ program
         const telegramPool = new TelegramPool(DATA_DIR, config.bots);
         await telegramPool.initialize({ includeDisabled: false });
 
-        const { ProgressBar } = await import('./utils/progress.js');
         let succeeded = 0;
         let failed = 0;
+        const names = nameWidth(files.map(file => options.name || path.basename(file)));
+        if (files.length > 1) ui.print();
 
         for (const file of files) {
-            const spinner = ora(`Preparing ${file}...`).start();
+            let live = null;
             try {
-                if (!fs.existsSync(file)) {
-                    spinner.fail(`File not found: ${file}`);
-                    failed++;
-                    continue;
-                }
-                if (!fs.statSync(file).isFile()) {
-                    spinner.fail(`Not a file, skipping: ${file}`);
-                    failed++;
-                    continue;
-                }
+                if (!fs.existsSync(file)) throw new Error('File not found');
+                if (!fs.statSync(file).isFile()) throw new Error('Not a file, skipped');
 
-                spinner.text = 'Processing file...';
-                let progressBar = null;
-
+                live = new ui.Live(options.name || path.basename(file));
                 const result = await processFile(file, {
                     password,
                     dataDir: DATA_DIR,
@@ -716,42 +691,33 @@ program
                     config,
                     telegramPool,
                     updateManifest: false,
-                    onProgress: (msg) => {
-                        if (!progressBar) spinner.text = `${file}: ${msg}`;
-                    },
-                    onByteProgress: ({ uploaded, total }) => {
-                        if (!progressBar) {
-                            spinner.stop();
-                            progressBar = new ProgressBar({ label: `Uploading ${file}`, total });
-                        }
-                        progressBar.update(uploaded);
-                    }
+                    onProgress: message => live.update(message),
+                    onByteProgress: ({ uploaded, total }) => live.progress(uploaded, total)
                 });
 
-                if (progressBar) {
-                    progressBar.complete(`Uploaded: ${result.filename}`);
-                } else {
-                    spinner.succeed(`Uploaded: ${chalk.green(result.filename)}`);
-                }
-                console.log(chalk.dim(`  Hash: ${result.hash}`));
-                console.log(chalk.dim(`  Size: ${formatBytes(result.originalSize)} → ${formatBytes(result.storedSize)}`));
-                console.log(chalk.dim(`  Chunks: ${result.chunks}`));
+                const took = live.stop();
+                ui.files(
+                    [{ filename: result.filename, hash: result.hash, original_size: result.originalSize }],
+                    () => [`${ui.bytes(result.storedSize)} sealed`.padStart(15), took.padStart(6), shortHash(result.hash)],
+                    { names }
+                );
                 succeeded++;
             } catch (err) {
-                spinner.fail(`Upload failed for ${file}: ${err.message}`);
+                live?.stop();
+                ui.fail(`${file}: ${err.message}`);
                 failed++;
             }
         }
 
         if (files.length > 1) {
-            console.log(chalk.cyan(`\nDone: ${succeeded} uploaded, ${failed} failed\n`));
+            ui.print();
+            ui.done(`${succeeded} uploaded${failed > 0 ? `, ${failed} failed` : ''}`);
         }
         if (succeeded > 0) {
             try {
                 await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool });
-                console.log(chalk.dim('Encrypted remote recovery manifest updated.'));
             } catch (error) {
-                console.log(chalk.yellow(`⚠ Files uploaded, but recovery manifest update failed: ${error.message}`));
+                ui.warn(`Files uploaded, but recovery manifest update failed: ${error.message}`);
                 process.exitCode = 1;
             }
         }
@@ -766,8 +732,7 @@ program
     .option('--at <when>', 'Download the file as it was then, e.g. "yesterday" or "2026-12-24 18:30"')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (identifier, output, options) => {
-        const spinner = ora('Looking up file...').start();
-
+        let live = null;
         try {
             const rawConfig = requireConfig(DATA_DIR);
 
@@ -779,60 +744,45 @@ program
             if (options.at) {
                 const moment = resolveMoment(db, options.at);
                 fileRecord = findRecord(db.listFilesAt(moment.at), identifier);
-                spinner.stop();
                 printMoment(moment);
             } else {
                 fileRecord = db.findByHash(identifier) || db.findByName(identifier);
             }
             if (!fileRecord) {
-                spinner.fail(`File not found: ${identifier}${options.at ? ` (${options.at})` : ''}`);
+                ui.fail(`File not found: ${identifier}${options.at ? ` (${options.at})` : ''}`);
                 if (!options.at && findRecord(db.listVersions(), identifier)) {
-                    console.log(chalk.dim(`  An old version exists. See it with \`tas history "${identifier}"\`.`));
+                    ui.note(`An old version exists. See it with \`tas history "${identifier}"\`.`);
                 }
                 db.close();
                 process.exit(1);
             }
             db.close();
 
-            spinner.stop();
-
             // Get and verify password
             const password = await getAndVerifyPassword(options.password, DATA_DIR);
             const config = resolveConfig(rawConfig, password);
             warnIfMultiBot(config);
 
-            spinner.start('Downloading...');
-
-            // Import progress bar
-            const { ProgressBar } = await import('./utils/progress.js');
-            let progressBar = null;
-
             const outputPath = output || options.output || resolveLogicalPath(process.cwd(), fileRecord.filename);
+            live = new ui.Live(path.basename(fileRecord.filename), { direction: 'open' });
             await retrieveFile(fileRecord, {
                 password,
                 dataDir: DATA_DIR,
                 outputPath,
                 config,
-                onProgress: (msg) => {
-                    if (!progressBar) spinner.text = msg;
-                },
+                onProgress: message => live.update(message),
                 onByteProgress: ({ downloaded, total }) => {
-                    if (!progressBar && total > 0) {
-                        spinner.stop();
-                        progressBar = new ProgressBar({ label: 'Downloading', total });
-                    }
-                    if (progressBar) progressBar.update(downloaded);
+                    if (total > 0) live.progress(downloaded, total);
                 }
             });
 
-            if (progressBar) {
-                progressBar.complete(`Downloaded: ${outputPath}`);
-            } else {
-                spinner.succeed(`Downloaded: ${chalk.green(outputPath)}`);
-            }
+            const took = live.stop();
+            ui.files([fileRecord], () => [took]);
+            ui.note(`saved to ${outputPath}`);
 
         } catch (err) {
-            spinner.fail(`Download failed: ${err.message}`);
+            live?.stop();
+            ui.fail(`Download failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -861,37 +811,23 @@ program
             }
 
             if (files.length === 0) {
-                console.log(chalk.yellow(moment
-                    ? '\n📭 No files were stored at that time.\n'
-                    : '\n📭 No files stored yet. Use `tas push <file>` to upload.\n'));
+                ui.print();
+                if (moment) ui.say('Nothing was stored at that time.');
+                else ui.say('Nothing stored yet. `tas push <file>` stores your first file.');
+                ui.print();
                 db.close();
                 return;
             }
 
-            console.log(chalk.cyan(`\n📦 Stored Files (${files.length})\n`));
-
-            if (options.long) {
-                console.log(chalk.dim('HASH'.padEnd(16) + 'SIZE'.padEnd(12) + 'CHUNKS'.padEnd(8) + 'DATE'.padEnd(12) + 'FILENAME'));
-                console.log(chalk.dim('─'.repeat(70)));
-
-                for (const file of files) {
-                    const hash = file.hash.substring(0, 12) + '...';
-                    const size = formatBytes(file.original_size).padEnd(12);
-                    const chunks = String(file.chunks).padEnd(8);
-                    const date = new Date(file.created_at).toLocaleDateString().padEnd(12);
-                    console.log(`${chalk.dim(hash.padEnd(16))}${size}${chunks}${date}${chalk.white(file.filename)}`);
-                }
-            } else {
-                for (const file of files) {
-                    console.log(`  ${chalk.blue('●')} ${file.filename} ${chalk.dim(`(${formatBytes(file.original_size)})`)}`);
-                }
-            }
-
-            console.log();
+            ui.title(ui.count(files.length, 'file'), ui.bytes(bytesOf(files)));
+            ui.files(files, file => options.long
+                ? [`${ui.bytes(file.stored_size)} sealed`, ui.count(file.chunks, 'chunk'), shortHash(file.hash), storedAt(file)]
+                : [storedAt(file)]);
+            ui.print();
             db.close();
 
         } catch (err) {
-            console.error(chalk.red('Error listing files:'), err.message);
+            ui.fail(`Error listing files: ${err.message}`);
             process.exit(1);
         }
     });
@@ -910,29 +846,27 @@ program
 
             let fileRecord = db.findByHash(identifier) || db.findByName(identifier);
             if (!fileRecord) {
-                console.log(chalk.red(`✗ File not found: ${identifier}`));
+                ui.fail(`File not found: ${identifier}`);
                 process.exit(1);
             }
 
             const keepHistory = keepsHistory(requireConfig(DATA_DIR));
             if (!options.hard && keepHistory) {
-                console.log(chalk.yellow(`  Note: you can bring it back later with \`tas restore "${fileRecord.filename}"\`. Use --hard to erase it and its old versions.`));
+                ui.note(`You can bring it back later with \`tas restore "${fileRecord.filename}"\`. Use --hard to erase it and its old versions.`);
             } else if (!options.hard) {
-                console.log(chalk.yellow('  Note: default delete removes the local index entry only — the encrypted copy stays on Telegram. Use --hard to also delete the Telegram message.'));
+                ui.note('Default delete removes the local index entry only — the encrypted copy stays on Telegram. Use --hard to also delete the Telegram message.');
             } else {
-                console.log(chalk.yellow('  Note: --hard deletes the Telegram message, but Telegram refuses to let bots delete messages older than 48 hours and may retain the underlying file blob (file_id can outlive the message). Treat as best-effort, not cryptographic erasure.'));
+                ui.note('--hard deletes the Telegram message, but Telegram refuses to let bots delete messages older than 48 hours and may retain the underlying file blob (file_id can outlive the message). Treat as best-effort, not cryptographic erasure.');
             }
 
-            const { confirm } = await inquirer.prompt([
-                {
-                    type: 'confirm',
-                    name: 'confirm',
-                    message: `Delete "${fileRecord.filename}" from index${options.hard ? ', its old versions and the Telegram messages' : ' (Telegram copy retained)'}?`,
-                    default: false
-                }
-            ]);
+            ui.print();
+            ui.files([fileRecord], file => [storedAt(file)]);
+            ui.print();
+            const confirmed = await confirm(
+                `Delete "${fileRecord.filename}" from index${options.hard ? ', its old versions and the Telegram messages' : ' (Telegram copy retained)'}?`
+            );
 
-            if (confirm) {
+            if (confirmed) {
                 const rawConfig = requireConfig(DATA_DIR);
                 const password = await getAndVerifyPassword(options.password, DATA_DIR);
                 const config = resolveConfig(rawConfig, password);
@@ -951,11 +885,11 @@ program
                 }
 
                 await deleteMessages(client, erasable);
-                console.log(chalk.green(`✓ Removed "${fileRecord.filename}"`));
+                ui.done(`Removed "${fileRecord.filename}"`);
             }
 
         } catch (err) {
-            console.error(chalk.red('Error deleting file:'), err.message);
+            ui.fail(`Error deleting file: ${err.message}`);
             process.exit(1);
         }
     });
@@ -971,12 +905,13 @@ function resolveMoment(db, text) {
 }
 
 function printMoment(moment) {
-    console.log(chalk.cyan(`\n🕰  As it was on ${moment.date.toLocaleString()}`));
+    ui.print();
+    ui.say(`As it was ${moment.date.toLocaleString()}`);
     if (!moment.complete) {
-        console.log(chalk.yellow(
-            `⚠ History is only complete since ${fromIndexTime(moment.completeSince).toLocaleString()}. ` +
+        ui.warn(
+            `History is only complete since ${fromIndexTime(moment.completeSince).toLocaleString()}. ` +
             'Files changed or deleted before that may be missing here.'
-        ));
+        );
     }
 }
 
@@ -998,10 +933,10 @@ async function deleteMessages(pool, chunks) {
         if (!deleted) refused++;
     }
     if (refused > 0) {
-        console.log(chalk.yellow(
-            `⚠ Telegram kept ${refused} of ${chunks.length} encrypted message(s). Bots cannot delete messages older than 48 hours; ` +
+        ui.warn(
+            `Telegram kept ${refused} of ${chunks.length} encrypted message(s). Bots cannot delete messages older than 48 hours; ` +
             'delete them in the bot\'s chat if you want them gone.'
-        ));
+        );
     }
 }
 
@@ -1041,18 +976,30 @@ program
 
             if (options.output) {
                 let failed = 0;
+                const names = nameWidth(records.map(record => record.filename));
+                ui.print();
                 for (const record of records) {
-                    const spinner = ora(`Downloading ${record.filename}...`).start();
+                    const live = new ui.Live(record.filename, { direction: 'open' });
                     try {
                         const outputPath = resolveLogicalPath(options.output, record.filename);
-                        await retrieveFile(record, { password, dataDir: DATA_DIR, outputPath, config, telegramPool: pool });
-                        spinner.succeed(outputPath);
+                        await retrieveFile(record, {
+                            password,
+                            dataDir: DATA_DIR,
+                            outputPath,
+                            config,
+                            telegramPool: pool,
+                            onByteProgress: ({ downloaded, total }) => live.progress(downloaded, total)
+                        });
+                        live.stop();
+                        ui.files([record], () => [], { names });
                     } catch (error) {
                         failed++;
-                        spinner.fail(`${record.filename}: ${error.message}`);
+                        live.stop();
+                        ui.fail(`${record.filename}: ${error.message}`);
                     }
                 }
-                console.log(chalk.cyan(`\n${records.length - failed} downloaded, ${failed} failed\n`));
+                ui.print();
+                ui.done(`${ui.count(records.length - failed, 'file')} saved in ${options.output}${failed > 0 ? `, ${failed} failed` : ''}`);
                 if (failed > 0) process.exitCode = 1;
                 return;
             }
@@ -1067,12 +1014,16 @@ program
                     throw new Error(`Restore rolled back because the recovery manifest could not be updated: ${error.message}`);
                 }
             }
-            for (const filename of restored.slice(0, 20)) console.log(`  ${chalk.green('↩')} ${filename}`);
-            if (restored.length > 20) console.log(chalk.dim(`  … and ${restored.length - 20} more`));
-            console.log(chalk.green(`✓ Restored ${restored.length} file(s)`) +
-                (unchanged.length > 0 ? chalk.dim(`, ${unchanged.length} already the same`) : ''));
+            const back = new Set(restored);
+            if (restored.length > 0) {
+                ui.print();
+                ui.files(records.filter(record => back.has(record.filename)).slice(0, 20), () => ['back']);
+                if (restored.length > 20) ui.note(`… and ${restored.length - 20} more`);
+                ui.print();
+            }
+            ui.done(`Restored ${ui.count(restored.length, 'file')}`, unchanged.length > 0 ? `${unchanged.length} already the same` : '');
         } catch (error) {
-            console.error(chalk.red('✗ Restore failed:'), error.message);
+            ui.fail(`Restore failed: ${error.message}`);
             process.exitCode = 1;
         } finally {
             db.close();
@@ -1104,18 +1055,26 @@ const historyCmd = program
             }
 
             const stats = db.getHistoryStats();
-            console.log(chalk.cyan(`\n🕰  ${target ? `Old versions of ${target}` : 'Recent changes'}\n`));
-            if (versions.length === 0) console.log(chalk.dim('  No old versions yet.'));
-            for (const version of versions.slice(0, 30)) {
-                console.log(
-                    `  ${chalk.blue('●')} ${version.filename} ${chalk.dim(`(${formatBytes(version.original_size)})`)}\n` +
-                    chalk.dim(`      ${fromIndexTime(version.since).toLocaleString()} → ${version.reason} ${fromIndexTime(version.removed_at).toLocaleString()}`)
-                );
+            const shown = versions.slice(0, 30);
+            ui.title(target ? `Old versions of ${target}` : 'What changed', shown.length > 0 ? 'newest first' : '');
+            if (shown.length === 0) {
+                ui.note('No old versions yet.');
+            } else {
+                // For one file, its current version on top shows what the old ones became.
+                const single = target && shown.every(version => version.filename === shown[0].filename)
+                    ? db.findByExactName(shown[0].filename)
+                    : null;
+                ui.files([...(single ? [{ ...single, current: true }] : []), ...shown],
+                    version => [`from ${storedAt(version)}`],
+                    { lead: version => version.current ? ['now', 'current'] : [ui.when(fromIndexTime(version.removed_at)), version.reason] });
             }
-            if (versions.length > 30) console.log(chalk.dim(`  … and ${versions.length - 30} more (use --json for all)`));
-            console.log(chalk.dim(`\n  ${stats.versions} old version(s), ${formatBytes(stats.bytes)} extra on Telegram. Complete since ${fromIndexTime(stats.completeSince).toLocaleString()}.`));
-            if (!keepsHistory(rawConfig)) console.log(chalk.yellow('  History is off, so new changes are not kept. Turn it on with `tas history on`.'));
-            console.log();
+            if (versions.length > 30) ui.note(`… and ${versions.length - 30} more (use --json for all)`);
+            ui.print();
+            ui.note((stats.versions > 0 ? `${ui.count(stats.versions, 'old version')}, ${ui.bytes(stats.bytes)} extra on Telegram. ` : '') +
+                `Complete since ${fromIndexTime(stats.completeSince).toLocaleString()}.`);
+            if (shown.length > 0) ui.note('Bring one back with `tas restore <path> --at "<when>"`.');
+            if (!keepsHistory(rawConfig)) ui.say('History is off, so new changes are not kept. Turn it on with `tas history on`.');
+            ui.print();
         } finally {
             db.close();
         }
@@ -1128,7 +1087,7 @@ for (const [name, enabled, description] of [
     historyCmd.command(name).description(description).action(async () => {
         const rawConfig = requireConfig(DATA_DIR);
         if (keepsHistory(rawConfig) === enabled) {
-            console.log(chalk.dim(`History is already ${name}`));
+            ui.note(`History is already ${name}`);
             return;
         }
         if (enabled) {
@@ -1142,7 +1101,8 @@ for (const [name, enabled, description] of [
             rawConfig.history = false;
         }
         saveConfig(DATA_DIR, rawConfig);
-        console.log(chalk.green(`✓ History is ${name}`) + chalk.dim(' (restart a running `tas sync start` or `tas mount` to apply it there)'));
+        ui.done(`History is ${name}`);
+        ui.note('Restart a running `tas sync start` or `tas mount` to apply it there.');
     });
 }
 
@@ -1162,18 +1122,12 @@ historyCmd
             const affected = recordsUnder(db.listVersions(), pathPrefix || '')
                 .filter(version => before === null || version.removed_at <= before).length;
             if (affected === 0) {
-                console.log(chalk.dim('No old versions to clear'));
+                ui.note('No old versions to clear');
                 return;
             }
             if (!options.yes) {
                 if (!process.stdin.isTTY) throw new Error('Clearing history without a terminal needs --yes');
-                const { confirmed } = await inquirer.prompt([{
-                    type: 'confirm',
-                    name: 'confirmed',
-                    message: `Forget ${affected} old version(s)? This cannot be undone. Current files are not touched.`,
-                    default: false
-                }]);
-                if (!confirmed) return;
+                if (!await confirm(`Forget ${affected} old version(s)? This cannot be undone. Current files are not touched.`)) return;
             }
 
             const { password, config, pool } = await openVault(options.password);
@@ -1186,9 +1140,9 @@ historyCmd
                 throw new Error(`Nothing was cleared because the recovery manifest could not be updated: ${error.message}`);
             }
             await deleteMessages(pool, chunks);
-            console.log(chalk.green(`✓ Forgot ${versions} old version(s)`));
+            ui.done(`Forgot ${versions} old version(s)`);
         } catch (error) {
-            console.error(chalk.red('✗ Clear failed:'), error.message);
+            ui.fail(`Clear failed: ${error.message}`);
             process.exitCode = 1;
         } finally {
             db.close();
@@ -1207,7 +1161,7 @@ program
             if (options.json) {
                 console.log(JSON.stringify({ initialized: false }));
             } else {
-                console.log(chalk.yellow('\n⚠️  TAS not initialized. Run `tas init` first.\n'));
+                ui.warn('TAS is not set up yet. Run `tas init` first.');
             }
             return;
         }
@@ -1242,24 +1196,30 @@ program
             return;
         }
 
-        console.log(chalk.cyan('\n📊 TAS Status\n'));
-        console.log(`  Initialized: ${chalk.white(new Date(config.createdAt).toLocaleDateString())}`);
-        console.log(`  Telegram user: ${chalk.white('@' + (config.username || 'unknown'))}`);
-        console.log(`  Bot pool: ${chalk.white(`${bots.filter(bot => bot.enabled !== false).length}/${bots.length} enabled`)}`);
-        console.log(`  Recovery manifest: ${config.remoteManifest ? chalk.green(config.remoteManifest.createdAt) : chalk.yellow('not published yet')}`);
-        console.log(`  Data dir: ${chalk.white(DATA_DIR)}`);
-        console.log(`  Files stored: ${chalk.white(files.length)}`);
-        console.log(`  Total size: ${chalk.white(formatBytes(totalSize))}`);
-        console.log(`  Compressed: ${chalk.white(formatBytes(storedSize))} ${chalk.dim(`(${savings}% saved)`)}`);
-        console.log(`  History: ${history.enabled ? chalk.white('on') : chalk.yellow('off')}${chalk.dim(`, ${history.versions} old version(s), ${formatBytes(history.bytes)} extra`)}`);
-        console.log();
+        const enabledBots = bots.filter(bot => bot.enabled !== false).length;
+        ui.header(ui.crestId(config), [
+            ui.strong(`${ui.count(files.length, 'file')}, ${ui.bytes(totalSize)}`),
+            `${ui.bytes(storedSize)} on Telegram${savings > 0 ? `, ${savings}% smaller` : ''}`,
+            `in @${bots[0]?.username || 'unknown'}${bots.length > 1 ? ` and ${ui.count(bots.length - 1, 'more bot')}` : ''}`,
+            ui.faint(`since ${new Date(config.createdAt).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric' })}, tas ${VERSION}`)
+        ]);
+        ui.facts([
+            ['owner', config.username ? `@${config.username}` : 'unknown'],
+            ['bots', `${enabledBots} of ${bots.length} enabled`],
+            ['history', `${history.enabled ? 'on' : 'off'}, ${ui.count(history.versions, 'old version')}, ${ui.bytes(history.bytes)} extra`],
+            ['recovery', config.remoteManifest
+                ? `manifest from ${ui.when(new Date(config.remoteManifest.createdAt))}`
+                : 'no manifest yet, the next upload publishes one'],
+            ['folder', DATA_DIR]
+        ]);
+        ui.print();
         db.close();
     });
 
 // ============== MOUNT COMMAND ==============
 program
     .command('mount <mountpoint>')
-    .description('🔥 Mount Telegram storage as a local folder (Linux FUSE or current macFUSE)')
+    .description('Mount Telegram storage as a local folder (Linux FUSE or current macFUSE)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .option('--allow-other', 'Allow other local users and services such as Samba to access the mount')
     .option('--at <when>', 'Mount everything read-only as it was then, e.g. "last tuesday" or "2026-12-24 18:30"')
@@ -1274,13 +1234,11 @@ program
             db.close();
         }
 
-        console.log(chalk.cyan('\n🗂️  Mounting Telegram as filesystem...\n'));
-
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
         const config = resolveConfig(rawConfig, password);
 
-        const spinner = ora('Initializing filesystem...').start();
+        const live = new ui.Live(path.basename(path.resolve(mountpoint)), { direction: 'open' }).update('mounting');
 
         try {
             // Resolve mount point to absolute path
@@ -1301,30 +1259,22 @@ program
             await tfs.initialize();
             await tfs.mount();
 
-            spinner.succeed(`Mounted at ${chalk.green(absMount)}`);
+            live.stop();
 
-            if (moment) {
-                printMoment(moment);
-                console.log(chalk.dim('   This folder is read-only. Copy out what you need, or use `tas restore`.'));
-            } else {
-                console.log(chalk.cyan('\n📁 Telegram storage is now a folder!\n'));
-                console.log(chalk.dim('   Commands you can use:'));
-                console.log(chalk.dim(`   ls ${absMount}          # List files`));
-                console.log(chalk.dim(`   cp file.pdf ${absMount}/  # Upload`));
-                console.log(chalk.dim(`   cat ${absMount}/file.txt  # Read`));
-                console.log(chalk.dim(`   rm ${absMount}/file.pdf   # Delete`));
-            }
-            console.log();
-            if (options.allowOther) {
-                console.log(chalk.yellow('Shared access is enabled; Unix file permissions still apply'));
-            }
-            console.log(chalk.yellow('Press Ctrl+C to unmount'));
+            if (moment) printMoment(moment);
+            ui.header(ui.crestId(rawConfig), [
+                ui.strong(moment ? 'Your vault, as it was' : 'Your vault is a folder now'),
+                ui.clean(absMount),
+                moment ? 'Read-only. Copy out what you need.' : 'Copy, open and delete files as usual.',
+                ui.faint('Ctrl+C unmounts it')
+            ]);
+            if (options.allowOther) ui.note('Shared access is on. Unix file permissions still apply.');
 
             // Handle graceful shutdown
             const cleanup = async () => {
-                console.log(chalk.dim('\n\nUnmounting...'));
+                ui.print();
                 await tfs.unmount();
-                console.log(chalk.green('✓ Unmounted successfully'));
+                ui.done('Unmounted');
                 process.exit(0);
             };
 
@@ -1335,12 +1285,16 @@ program
             await new Promise(() => { });
 
         } catch (err) {
-            spinner.fail(`Mount failed: ${err.message}`);
-            console.log(chalk.dim('\nNote: FUSE requires libfuse to be installed:'));
-            console.log(chalk.dim('  Ubuntu/Debian: sudo apt install fuse libfuse-dev'));
-            console.log(chalk.dim('  Fedora: sudo dnf install fuse fuse-devel'));
-            console.log(chalk.dim('  macOS: install current macFUSE and Xcode Command Line Tools, then reinstall TAS\n'));
-            console.log(chalk.dim('  Samba: enable user_allow_other in /etc/fuse.conf and mount with --allow-other\n'));
+            live.stop();
+            ui.fail(`Mount failed: ${err.message}`);
+            ui.print();
+            ui.note('Mounting needs FUSE on this computer:');
+            ui.facts([
+                ['Ubuntu, Debian', 'sudo apt install fuse libfuse-dev'],
+                ['Fedora', 'sudo dnf install fuse fuse-devel'],
+                ['macOS', 'install current macFUSE and Xcode Command Line Tools, then reinstall TAS'],
+                ['Samba', 'enable user_allow_other in /etc/fuse.conf and mount with --allow-other']
+            ]);
             process.exit(1);
         }
     });
@@ -1353,8 +1307,6 @@ program
     .action(async (mountpoint) => {
         const absMount = path.resolve(mountpoint);
 
-        const spinner = ora('Unmounting...').start();
-
         try {
             const { execFileSync } = await import('child_process');
 
@@ -1364,11 +1316,11 @@ program
             const args = isMac ? ['unmount', 'force', absMount] : ['-u', absMount];
             execFileSync(executable, args, { stdio: 'pipe' });
 
-            spinner.succeed(`Unmounted ${chalk.green(absMount)}`);
+            ui.done(`Unmounted ${absMount}`);
         } catch (err) {
-            spinner.fail(`Unmount failed: ${err.message}`);
+            ui.fail(`Unmount failed: ${err.message}`);
             const retry = process.platform === 'darwin' ? `diskutil unmount force ${absMount}` : `fusermount -u ${absMount}`;
-            console.log(chalk.dim('\nTry: ' + retry));
+            ui.note(`Try: ${retry}`);
             process.exit(1);
         }
     });
@@ -1390,7 +1342,7 @@ tagCmd
 
             const fileRecord = db.findByHash(file) || db.findByName(file);
             if (!fileRecord) {
-                console.log(chalk.red(`✗ File not found: ${file}`));
+                ui.fail(`File not found: ${file}`);
                 process.exit(1);
             }
 
@@ -1409,12 +1361,11 @@ tagCmd
             }
 
             const allTags = db.getFileTags(fileRecord.id);
-            console.log(chalk.green(`✓ Tags updated for "${fileRecord.filename}"`));
-            console.log(chalk.dim(`  Tags: ${allTags.join(', ')}`));
+            ui.files([fileRecord], () => [allTags.join(', ')]);
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1431,7 +1382,7 @@ tagCmd
 
             const fileRecord = db.findByHash(file) || db.findByName(file);
             if (!fileRecord) {
-                console.log(chalk.red(`✗ File not found: ${file}`));
+                ui.fail(`File not found: ${file}`);
                 process.exit(1);
             }
 
@@ -1450,12 +1401,11 @@ tagCmd
             }
 
             const allTags = db.getFileTags(fileRecord.id);
-            console.log(chalk.green(`✓ Tags updated for "${fileRecord.filename}"`));
-            console.log(chalk.dim(`  Tags: ${allTags.length > 0 ? allTags.join(', ') : '(none)'}`));
+            ui.files([fileRecord], () => [allTags.length > 0 ? allTags.join(', ') : 'no tags']);
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1472,31 +1422,27 @@ tagCmd
                 // List files with this tag
                 const files = db.findByTag(tag);
                 if (files.length === 0) {
-                    console.log(chalk.yellow(`\n📭 No files with tag "${tag}"\n`));
+                    ui.say(`No files with tag "${tag}"`);
                 } else {
-                    console.log(chalk.cyan(`\n🏷️  Files tagged "${tag}" (${files.length})\n`));
-                    for (const file of files) {
-                        console.log(`  ${chalk.blue('●')} ${file.filename} ${chalk.dim(`(${formatBytes(file.original_size)})`)}`);
-                    }
-                    console.log();
+                    ui.title(`Tagged "${tag}"`, ui.count(files.length, 'file'));
+                    ui.files(files, file => [storedAt(file)]);
+                    ui.print();
                 }
             } else {
                 // List all tags
                 const tags = db.getAllTags();
                 if (tags.length === 0) {
-                    console.log(chalk.yellow('\n📭 No tags created yet. Use `tas tag add <file> <tag>` to add tags.\n'));
+                    ui.say('No tags created yet. Use `tas tag add <file> <tag>` to add tags.');
                 } else {
-                    console.log(chalk.cyan(`\n🏷️  All Tags (${tags.length})\n`));
-                    for (const t of tags) {
-                        console.log(`  ${chalk.blue('●')} ${t.tag} ${chalk.dim(`(${t.count} file${t.count > 1 ? 's' : ''})`)}`);
-                    }
-                    console.log();
+                    ui.title(ui.count(tags.length, 'tag'));
+                    ui.table(tags.map(({ tag: name, count }) => [name, ui.count(count, 'file')]));
+                    ui.print();
                 }
             }
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1514,12 +1460,12 @@ syncCmd
             const absPath = path.resolve(folder);
 
             if (!fs.existsSync(absPath)) {
-                console.log(chalk.red(`✗ Folder not found: ${absPath}`));
+                ui.fail(`Folder not found: ${absPath}`);
                 process.exit(1);
             }
 
             if (!fs.statSync(absPath).isDirectory()) {
-                console.log(chalk.red(`✗ Not a directory: ${absPath}`));
+                ui.fail(`Not a directory: ${absPath}`);
                 process.exit(1);
             }
 
@@ -1527,12 +1473,12 @@ syncCmd
             db.init();
 
             db.addSyncFolder(absPath);
-            console.log(chalk.green(`✓ Added sync folder: ${absPath}`));
-            console.log(chalk.dim('  Use `tas sync start` to begin syncing'));
+            ui.done(`Added sync folder: ${absPath}`);
+            ui.note('Use `tas sync start` to begin syncing');
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1548,11 +1494,11 @@ syncCmd
             db.init();
 
             db.removeSyncFolder(absPath);
-            console.log(chalk.green(`✓ Removed sync folder: ${absPath}`));
+            ui.done(`Removed sync folder: ${absPath}`);
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1570,49 +1516,43 @@ syncCmd
             const syncProcess = readSyncLock(DATA_DIR);
 
             if (syncProcess?.running) {
-                console.log(chalk.green(`\n● Sync process running (PID ${syncProcess.pid})`));
+                ui.done('Sync is running', `process ${syncProcess.pid}`);
             } else if (syncProcess) {
-                console.log(chalk.yellow('\n○ Stale sync process lock will be recovered on next start'));
+                ui.say('Sync stopped without cleaning up. The next start takes care of it.');
             } else {
-                console.log(chalk.dim('\n○ Sync process not running'));
+                ui.say('Sync is not running');
             }
 
             if (folders.length === 0) {
-                console.log(chalk.yellow('\n📭 No folders registered for sync.'));
-                console.log(chalk.dim('   Use `tas sync add <folder>` to add a folder.\n'));
+                ui.say('No folders registered for sync.');
+                ui.note('Use `tas sync add <folder>` to add a folder.');
             } else {
-                console.log(chalk.cyan(`\n📁 Sync Folders (${folders.length})\n`));
+                ui.title(ui.count(folders.length, 'folder'));
                 for (const folder of folders) {
                     const states = db.getFolderSyncStates(folder.id);
-                    const status = folder.enabled ? chalk.green('enabled') : chalk.dim('disabled');
-                    console.log(`  ${chalk.blue('●')} ${folder.local_path}`);
                     const unstored = db.getUnstoredSyncPaths(folder.id);
-                    console.log(chalk.dim(
-                        `    Status: ${status} | Files tracked: ${states.length} | Stored: ${states.length - unstored.length}`
-                    ));
+                    ui.done(folder.local_path, folder.enabled ? '' : 'disabled');
+                    ui.note(`Files tracked: ${states.length} | Stored: ${states.length - unstored.length}`);
                     if (unstored.length > 0) {
-                        console.log(chalk.yellow(`    ⚠ ${unstored.length} tracked file(s) have no stored copy:`));
-                        for (const file of unstored.slice(0, 10)) console.log(chalk.dim(`      ${file}`));
-                        if (unstored.length > 10) console.log(chalk.dim(`      … and ${unstored.length - 10} more`));
-                        console.log(chalk.dim('      Sync skips these. To upload them again: `tas sync start --reupload-missing`'));
+                        ui.print();
+                        ui.warn(`${unstored.length} tracked file(s) have no stored copy:`);
+                        for (const file of unstored.slice(0, 10)) ui.note(`  ${file}`);
+                        if (unstored.length > 10) ui.note(`  … and ${unstored.length - 10} more`);
+                        ui.note('Sync skips these. To upload them again: `tas sync start --reupload-missing`');
                     }
                 }
-                console.log();
+                ui.print();
             }
 
             if (pending.length > 0) {
-                console.log(chalk.yellow(`↻ Pending uploads: ${pending.length}`));
-                for (const upload of pending) {
-                    console.log(chalk.dim(
-                        `  ${upload.filename}: ${upload.uploaded_chunks}/${upload.total_chunks} chunks`
-                    ));
-                }
-                console.log(chalk.dim('  `tas sync start` resumes these automatically.\n'));
+                ui.say(ui.count(pending.length, 'unfinished upload'));
+                ui.files(pending, upload => [`${upload.uploaded_chunks} of ${ui.count(upload.total_chunks, 'chunk')}`]);
+                ui.note('`tas sync start` resumes these automatically.');
             }
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -1626,8 +1566,6 @@ syncCmd
     .option('--no-resume', 'Skip automatic recovery of interrupted uploads')
     .option('--reupload-missing', 'Upload tracked files again when their stored copy is gone')
     .action(async (options) => {
-        console.log(chalk.cyan('\n🔄 Starting folder sync...\n'));
-
         let password;
         let config;
         try {
@@ -1641,7 +1579,7 @@ syncCmd
             password = await getAndVerifyPassword(passwordOption, DATA_DIR);
             config = resolveConfig(rawConfig, password);
         } catch (error) {
-            console.error(chalk.red('Sync failed:'), error.message);
+            ui.fail(`Sync failed: ${error.message}`);
             process.exit(1);
         }
 
@@ -1649,7 +1587,7 @@ syncCmd
         if (options.limit) {
             const match = options.limit.match(/^(\d+)([kmg]?)$/i);
             if (!match) {
-                console.error(chalk.red('Invalid limit format. Use e.g. 500k, 1m'));
+                ui.fail('Invalid limit format. Use e.g. 500k, 1m');
                 process.exit(1);
             }
             const val = parseInt(match[1]);
@@ -1659,7 +1597,7 @@ syncCmd
             else if (unit === 'g') limitRate = val * 1024 * 1024 * 1024;
             else limitRate = val;
 
-            console.log(chalk.dim(`   Bandwidth limit: ${options.limit}/s`));
+            ui.note(`Bandwidth limit: ${options.limit}/s`);
         }
 
         let syncLock = null;
@@ -1679,76 +1617,103 @@ syncCmd
             await syncEngine.initialize();
 
             // Set up event handlers
+            // Counts go on one moving line in a terminal and to the log elsewhere.
+            let scan = null;
+            const scanning = (folder, status) => {
+                if (!process.stderr.isTTY) ui.note(status);
+                else scan = (scan || new ui.Live(path.basename(folder))).update(status);
+            };
+            const endScan = () => {
+                scan?.stop();
+                scan = null;
+            };
+            let scanned = '';
+            const stored = file => {
+                const record = syncEngine.db.findByExactName(file);
+                if (record) ui.files([record], () => [storedAt(record)], { names: 32 });
+                else ui.done(file, 'stored');
+            };
+
             syncEngine.on('sync-start', ({ folder }) => {
-                console.log(chalk.blue(`📂 Scanning: ${folder}`));
+                scanned = folder;
+                ui.title(folder);
             });
 
-            syncEngine.on('sync-complete', ({ folder, uploaded, skipped }) => {
-                console.log(chalk.green(`✓ Synced: ${uploaded} uploaded, ${skipped} unchanged`));
+            syncEngine.on('sync-complete', ({ uploaded, skipped }) => {
+                endScan();
+                ui.note(`${uploaded} uploaded, ${skipped} unchanged`);
             });
 
             syncEngine.on('reupload-missing', ({ count }) => {
-                console.log(chalk.cyan(`↻ ${count} tracked file(s) have no stored copy; uploading the ones still in this folder`));
+                ui.say(`${ui.count(count, 'tracked file')} with no stored copy, uploading the ones still in this folder`);
             });
 
             syncEngine.on('scan-progress', (progress) => {
                 if (progress.phase === 'discover') {
-                    console.log(chalk.dim(
-                        `  Scanning: ${progress.files} files across ${progress.directories} directories`
-                    ));
+                    scanning(scanned, `${progress.files} files across ${progress.directories} directories so far`);
                 } else if (progress.phase === 'discovered') {
-                    console.log(chalk.dim(
-                        `  Found ${progress.files} files across ${progress.directories} directories`
-                    ));
+                    endScan();
+                    ui.note(`${ui.count(progress.files, 'file')} across ${ui.count(progress.directories, 'directory', 'directories')}`);
                 } else if (progress.phase === 'check') {
-                    console.log(chalk.dim(
-                        `  Checked ${progress.checked}/${progress.total}: ${progress.file}`
-                    ));
+                    scanning(scanned, `checked ${progress.checked} of ${progress.total}  ${progress.file}`);
                 }
             });
 
+            let upload = null;
+            const endUpload = () => {
+                upload?.stop();
+                upload = null;
+            };
+
             syncEngine.on('file-upload-start', ({ file }) => {
-                console.log(chalk.dim(`  ↑ Uploading: ${file}`));
+                endScan();
+                if (process.stderr.isTTY) upload = new ui.Live(file).update('uploading');
             });
 
+            syncEngine.on('progress', ({ message }) => upload?.update(message));
+
             syncEngine.on('file-upload-complete', ({ file }) => {
-                console.log(chalk.green(`  ✓ Uploaded: ${file}`));
+                endUpload();
+                stored(file);
             });
 
             syncEngine.on('file-upload-error', ({ file, error }) => {
-                console.log(chalk.red(`  ✗ Failed: ${file} - ${error}`));
+                endUpload();
+                ui.fail(`${file}: ${error}`);
             });
 
             syncEngine.on('manifest-error', ({ error }) => {
-                console.log(chalk.yellow(`  ⚠ Files synced, but remote recovery manifest failed: ${error}`));
+                ui.warn(`Files synced, but remote recovery manifest failed: ${error}`);
             });
 
             syncEngine.on('resume-upload-start', ({ file }) => {
-                console.log(chalk.dim(`  ↻ Resuming: ${file}`));
+                if (process.stderr.isTTY) upload = new ui.Live(file).update('finishing an interrupted upload');
             });
 
             syncEngine.on('resume-upload-complete', ({ file }) => {
-                console.log(chalk.green(`  ✓ Resumed: ${file}`));
+                endUpload();
+                stored(file);
             });
 
             syncEngine.on('resume-upload-error', ({ file, error }) => {
-                console.log(chalk.yellow(`  ⚠ Could not resume ${file}: ${error}`));
+                endUpload();
+                ui.warn(`Could not resume ${file}: ${error}`);
             });
 
             syncEngine.on('resume-complete', ({ completed, remaining }) => {
-                console.log(chalk.cyan(`↻ Recovery complete: ${completed} resumed, ${remaining} still pending`));
+                ui.note(`${ui.count(completed, 'interrupted upload')} finished, ${remaining} still pending`);
             });
 
             syncEngine.on('staging-pruned', ({ removed, reclaimedBytes }) => {
-                console.log(chalk.dim(`  Cleaned ${removed} stale staging director${removed === 1 ? 'y' : 'ies'} (${formatBytes(reclaimedBytes)})`));
+                ui.note(`Cleaned ${removed} stale staging director${removed === 1 ? 'y' : 'ies'} (${ui.bytes(reclaimedBytes)})`);
             });
 
             syncEngine.on('watch-start', ({ folder }) => {
-                console.log(chalk.cyan(`👁️  Watching: ${folder}`));
+                ui.note(`Watching ${folder}`);
             });
 
             syncEngine.on('watch-error', ({ folder, error }) => {
-                console.log(chalk.red(`  ✗ Cannot watch ${folder}: ${error}`));
+                ui.fail(`Cannot watch ${folder}: ${error}`);
             });
 
             // Install shutdown handlers before the initial scan. Large or slow
@@ -1757,10 +1722,11 @@ syncCmd
             const cleanup = () => {
                 if (stopping) return;
                 stopping = true;
-                console.log(chalk.dim('\n\nStopping sync...'));
+                ui.stopLive();
+                ui.print();
                 syncEngine.stop();
                 syncLock.release();
-                console.log(chalk.green('✓ Sync stopped'));
+                ui.done('Sync stopped');
                 // A handled shutdown is clean. This also prevents
                 // Restart=on-failure service managers from reviving it.
                 process.exit(0);
@@ -1776,16 +1742,17 @@ syncCmd
 
             if (!syncEngine.running) return;
 
-            console.log(chalk.cyan('\n✨ Sync active! Watching for changes...'));
-            console.log(chalk.dim(`Process ID: ${process.pid}`));
-            console.log(chalk.yellow('Press Ctrl+C to stop\n'));
+            ui.print();
+            ui.done('In sync. Changes upload by themselves.', `process ${process.pid}, Ctrl+C stops it`);
+            ui.print();
 
             // Keep process running
             await new Promise(() => { });
 
         } catch (err) {
             syncLock?.release();
-            console.error(chalk.red('Sync failed:'), err.message);
+            ui.stopLive();
+            ui.fail(`Sync failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -1795,14 +1762,10 @@ syncCmd
     .description('Download all Telegram files to sync folders (two-way sync)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (options) => {
-        console.log(chalk.cyan('\n📥 Pulling files from Telegram...\n'));
-
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
         const config = resolveConfig(rawConfig, password);
         warnIfMultiBot(config);
-
-        const spinner = ora('Loading...').start();
 
         try {
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
@@ -1810,18 +1773,19 @@ syncCmd
 
             const folders = db.getSyncFolders();
             if (folders.length === 0) {
-                spinner.warn('No sync folders registered. Use `tas sync add <folder>` first.');
+                ui.warn('No sync folders registered. Use `tas sync add <folder>` first.');
                 process.exit(0);
             }
 
             // Get all files from Telegram index
             const files = db.listAll();
             if (files.length === 0) {
-                spinner.info('No files in Telegram storage.');
+                ui.say('Nothing stored yet.');
                 process.exit(0);
             }
 
-            spinner.succeed(`Found ${files.length} files in Telegram`);
+            ui.title(ui.count(files.length, 'file'), `into ${folders[0].local_path}`);
+            const names = nameWidth(files.map(file => file.filename));
 
             // Download each file that matches a sync folder.
             // Remote files are stored under their sync relative path
@@ -1841,7 +1805,7 @@ syncCmd
                 try {
                     targetPath = resolveLogicalPath(folder.local_path, file.filename);
                 } catch (error) {
-                    console.log(chalk.red(`  ✗ Refusing unsafe logical path ${file.filename}: ${error.message}`));
+                    ui.fail(`Refusing unsafe logical path ${file.filename}: ${error.message}`);
                     continue;
                 }
 
@@ -1853,7 +1817,6 @@ syncCmd
                             skipped++;
                             continue;
                         }
-                        console.log(chalk.yellow(`  ↻ Updating modified file: ${file.filename}`));
                     } catch {
                         // Hash failed — fall through and re-download
                     }
@@ -1865,8 +1828,7 @@ syncCmd
                     fs.mkdirSync(targetDir, { recursive: true });
                 }
 
-                console.log(chalk.dim(`  ↓ Downloading: ${file.filename}`));
-
+                const live = new ui.Live(file.filename, { direction: 'open' });
                 try {
                     await retrieveFile(file, {
                         password,
@@ -1874,7 +1836,7 @@ syncCmd
                         outputPath: targetPath,
                         config,
                         telegramPool,
-                        onProgress: () => { }
+                        onByteProgress: ({ downloaded: received, total }) => live.progress(received, total)
                     });
 
                     // Update sync state
@@ -1882,18 +1844,22 @@ syncCmd
                     const stats = fs.statSync(targetPath);
                     db.updateSyncState(folder.id, file.filename, hash, stats.mtimeMs);
 
-                    console.log(chalk.green(`  ✓ Downloaded: ${file.filename}`));
+                    live.stop();
+                    ui.files([file], () => ['saved'], { names });
                     downloaded++;
                 } catch (err) {
-                    console.log(chalk.red(`  ✗ Failed: ${file.filename} - ${err.message}`));
+                    live.stop();
+                    ui.fail(`${file.filename}: ${err.message}`);
                 }
             }
 
-            console.log(chalk.green(`\n✓ Pull complete: ${downloaded} downloaded, ${skipped} skipped\n`));
+            ui.print();
+            ui.done(`${downloaded} downloaded, ${skipped} already the same`);
 
             db.close();
         } catch (err) {
-            spinner.fail(`Pull failed: ${err.message}`);
+            ui.stopLive();
+            ui.fail(`Pull failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -1905,14 +1871,10 @@ program
     .option('-p, --password <password>', 'Encryption password')
     .option('--deep', 'Download, authenticate, decompress, and SHA-256 verify every file')
     .action(async (options) => {
-        console.log(chalk.cyan('\n🔍 Verifying file integrity...\n'));
-
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
         const config = resolveConfig(rawConfig, password);
         warnIfMultiBot(config);
-
-        const spinner = ora('Checking files...').start();
 
         try {
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
@@ -1920,15 +1882,14 @@ program
 
             const files = db.listAll();
             if (files.length === 0) {
-                spinner.info('No files in storage.');
+                ui.say('Nothing stored yet.');
                 process.exit(0);
             }
 
-            spinner.text = 'Connecting to Telegram...';
-
             const client = new TelegramPool(DATA_DIR, config.bots);
 
-            spinner.succeed(`Checking ${files.length} files...`);
+            ui.title(`Checking ${ui.count(files.length, 'file')}`, options.deep ? 'downloading and opening every one' : 'asking Telegram for every chunk');
+            const names = nameWidth(files.map(file => file.filename));
 
             let valid = 0;
             let missing = 0;
@@ -1936,6 +1897,7 @@ program
             const verifyDir = options.deep ? fs.mkdtempSync(path.join(os.tmpdir(), 'tas-verify-')) : null;
 
             for (const file of files) {
+                const live = new ui.Live(file.filename, { direction: 'open' }).update('checking');
                 const chunks = db.getChunks(file.id);
                 let fileValid = true;
 
@@ -1969,7 +1931,8 @@ program
                             dataDir: DATA_DIR,
                             outputPath: verifyPath,
                             config,
-                            telegramPool: client
+                            telegramPool: client,
+                            onByteProgress: ({ downloaded, total }) => live.progress(downloaded, total)
                         });
                         try { fs.unlinkSync(verifyPath); } catch { }
                     } catch (error) {
@@ -1978,51 +1941,33 @@ program
                     }
                 }
 
-                if (fileValid) {
-                    console.log(`  ${chalk.green('✓')} ${file.filename}`);
-                    valid++;
-                } else {
-                    console.log(`  ${chalk.red('✗')} ${file.filename} ${chalk.dim('(missing)')}`);
-                    missing++;
-                }
+                live.stop();
+                ui.files([file], () => [fileValid ? 'ok' : 'damaged or missing'], { names, alert: !fileValid });
+                if (fileValid) valid++;
+                else missing++;
             }
 
-            console.log();
+            ui.print();
             if (verifyDir) {
                 try { fs.rmSync(verifyDir, { recursive: true, force: true }); } catch { }
             }
-            console.log(chalk.cyan('📊 Verification Results'));
-            console.log(`   Valid: ${chalk.green(valid)}`);
-            console.log(`   Missing: ${chalk.red(missing)}`);
-
             if (errors.length > 0) {
-                console.log(chalk.yellow('\n⚠️  Issues found:'));
-                for (const err of errors) {
-                    console.log(chalk.dim(`   ${err.file}: ${err.error}`));
-                }
-                console.log(chalk.dim('\n   Tip: Re-upload missing files with `tas push <file>`'));
+                ui.warn(`${missing} of ${ui.count(files.length, 'file')} cannot be read back`);
+                for (const err of errors) ui.note(`  ${err.file}: ${err.error}`);
+                ui.note('If you still have them, store them again with `tas push <file>`.');
             } else {
-                console.log(chalk.green('\n✨ All files intact!'));
+                ui.done(`All ${ui.count(valid, 'file')} ${options.deep ? 'came back intact' : 'are still on Telegram'}`);
             }
 
-            console.log();
+            ui.print();
             db.close();
 
         } catch (err) {
-            spinner.fail(`Verification failed: ${err.message}`);
+            ui.stopLive();
+            ui.fail(`Verification failed: ${err.message}`);
             process.exit(1);
         }
     });
-
-// Helper function
-function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-    if (bytes === 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-}
 
 // ============== SEARCH COMMAND ==============
 program
@@ -2039,22 +1984,17 @@ program
                 : db.search(query);
 
             if (results.length === 0) {
-                console.log(chalk.yellow(`\n📭 No files found matching "${query}"\n`));
+                ui.say(`No files found matching "${query}"`);
                 db.close();
                 return;
             }
 
-            console.log(chalk.cyan(`\n🔍 Search Results for "${query}" (${results.length})\n`));
-
-            for (const file of results) {
-                const tags = file.tags ? chalk.dim(` [${file.tags}]`) : '';
-                console.log(`  ${chalk.blue('●')} ${file.filename} ${chalk.dim(`(${formatBytes(file.original_size)})`)}${tags}`);
-            }
-
-            console.log();
+            ui.title(`"${query}"`, ui.count(results.length, 'file'));
+            ui.files(results, file => [storedAt(file), (file.tags || '').replaceAll(',', ', ')]);
+            ui.print();
             db.close();
         } catch (err) {
-            console.error(chalk.red('Search failed:'), err.message);
+            ui.fail(`Search failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -2079,32 +2019,24 @@ program
             try { orphans = db.getIncompleteUploads(); } catch { orphans = []; }
 
             if (pending.length === 0 && orphans.length === 0) {
-                console.log(chalk.yellow('\n📭 No interrupted uploads found.\n'));
+                ui.say('No interrupted uploads found.');
                 db.close();
                 return;
             }
 
             if (orphans.length > 0) {
-                console.log(chalk.yellow(`\n⚠ ${orphans.length} incomplete file record(s) from interrupted uploads (pre-2.5):\n`));
+                ui.warn(`${orphans.length} incomplete file record(s) from interrupted uploads (pre-2.5):`);
                 for (const o of orphans) {
-                    console.log(`  ${chalk.blue('●')} ${o.filename} ${chalk.dim(`(${o.actual_chunks}/${o.chunks} chunks)`)}`);
+                    ui.done(`  ${o.filename}`, `${o.actual_chunks} of ${ui.count(o.chunks, 'chunk')}`);
                 }
-                console.log(chalk.dim('\n  Current versions clean up partial uploads automatically.'));
-                console.log(chalk.dim('  Clear these leftovers, then re-run `tas push <file>` to retry.\n'));
+                ui.note('Current versions clean up partial uploads automatically.');
+                ui.note('Clear these leftovers, then re-run `tas push <file>` to retry.');
 
-                const { clearOrphans } = await inquirer.prompt([
-                    {
-                        type: 'confirm',
-                        name: 'clearOrphans',
-                        message: 'Delete incomplete file records now?',
-                        default: true
-                    }
-                ]);
-                if (clearOrphans) {
+                if (await confirm('Delete incomplete file records now?', true)) {
                     for (const o of orphans) {
                         try { db.deleteFileCascade(o.id); } catch { }
                     }
-                    console.log(chalk.green('✓ Cleared incomplete uploads — retry with `tas push <file>`'));
+                    ui.done('Cleared incomplete uploads. Retry with `tas push <file>`');
                 }
                 orphans = [];
             }
@@ -2114,31 +2046,24 @@ program
                 return;
             }
 
-            console.log(chalk.cyan(`\n🔄 Pending Uploads (${pending.length})\n`));
-
-            for (const upload of pending) {
-                const progress = Math.round((upload.uploaded_chunks / upload.total_chunks) * 100);
-                console.log(`  ${chalk.blue('●')} ${upload.filename}`);
-                console.log(chalk.dim(`    Progress: ${upload.uploaded_chunks}/${upload.total_chunks} chunks (${progress}%)`));
-                console.log(chalk.dim(`    Started: ${new Date(upload.created_at).toLocaleString()}`));
-            }
-
-            console.log();
+            ui.title(ui.count(pending.length, 'unfinished upload'));
+            ui.files(pending, upload => [
+                `${upload.uploaded_chunks} of ${ui.count(upload.total_chunks, 'chunk')} sent`,
+                `started ${ui.when(fromIndexTime(upload.created_at))}`
+            ]);
+            ui.print();
 
             let action = options.clear ? 'clear' : options.yes ? 'resume' : null;
             if (!action) {
-                ({ action } = await inquirer.prompt([
-                    {
-                        type: 'list',
-                        name: 'action',
-                        message: 'What would you like to do?',
-                        choices: [
-                            { name: 'Resume all pending uploads', value: 'resume' },
-                            { name: 'Clear all pending uploads', value: 'clear' },
-                            { name: 'Cancel', value: 'cancel' }
-                        ]
-                    }
-                ]));
+                action = await ask({
+                    type: 'list',
+                    message: 'What should happen to them?',
+                    choices: [
+                        { name: 'Finish them', value: 'resume' },
+                        { name: 'Throw them away', value: 'clear' },
+                        { name: 'Nothing for now', value: 'cancel' }
+                    ]
+                });
             }
 
             if (action === 'cancel') {
@@ -2151,7 +2076,7 @@ program
                 const password = await getAndVerifyPassword(options.password, DATA_DIR);
                 const config = resolveConfig(rawConfig, password);
                 const result = await clearPendingUploads({ dataDir: DATA_DIR, config, db });
-                console.log(chalk.green(`✓ Cleared ${result.cleared} pending upload${result.cleared === 1 ? '' : 's'}`));
+                ui.done(`Cleared ${result.cleared} pending upload${result.cleared === 1 ? '' : 's'}`);
                 db.close();
                 return;
             }
@@ -2159,7 +2084,7 @@ program
             // Resume uploads
             const rawConfig = loadConfig(DATA_DIR);
             if (!rawConfig) {
-                console.log(chalk.red('✗ TAS not initialized.'));
+                ui.fail('TAS is not set up yet. Run `tas init` first.');
                 db.close();
                 return;
             }
@@ -2169,32 +2094,34 @@ program
             const config = resolveConfig(rawConfig, password);
             warnIfMultiBot(config);
 
+            let live = null;
             const result = await resumePendingUploads({
                 dataDir: DATA_DIR,
                 password,
                 config,
                 db,
-                onUploadStart: upload => console.log(chalk.cyan(`\n📤 Resuming: ${upload.filename}`)),
-                onChunkStart: (upload, chunk) => console.log(
-                    chalk.dim(`  ↑ Uploading chunk ${chunk.chunk_index + 1}/${upload.total_chunks}...`)
-                ),
-                onUploadComplete: upload => console.log(chalk.green(`  ✓ Completed: ${upload.filename}`)),
-                onUploadError: (upload, error) => console.log(chalk.red(`  ✗ ${upload.filename}: ${error.message}`)),
-                onManifestError: error => console.log(
-                    chalk.yellow(`\n⚠ Uploads resumed, but recovery manifest failed: ${error.message}\n`)
-                )
+                onUploadStart: upload => { live = new ui.Live(upload.filename); },
+                onChunkStart: (upload, chunk) => live?.update(`chunk ${chunk.chunk_index + 1} of ${upload.total_chunks}`),
+                onUploadComplete: upload => {
+                    live?.stop();
+                    ui.files([upload], () => ['stored']);
+                },
+                onUploadError: (upload, error) => {
+                    live?.stop();
+                    ui.fail(`${upload.filename}: ${error.message}`);
+                },
+                onManifestError: error => ui.warn(`Uploads resumed, but recovery manifest failed: ${error.message}`)
             });
             db.close();
             if (result.remaining === 0) {
-                const suffix = result.manifestUpdated ? ' and recovery manifest updated' : '';
-                console.log(chalk.green(`\n✨ All uploads resumed${suffix}!\n`));
+                ui.done('All uploads finished');
             } else {
-                console.log(chalk.yellow(`\n⚠ ${result.remaining} upload(s) remain incomplete. Review the errors above or clear them with \`tas resume --clear\`.\n`));
+                ui.warn(`${result.remaining} upload(s) remain incomplete. Review the errors above or clear them with \`tas resume --clear\`.`);
                 process.exitCode = 1;
             }
 
         } catch (err) {
-            console.error(chalk.red('Resume failed:'), err.message);
+            ui.fail(`Resume failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -2202,7 +2129,7 @@ program
 // ============== SHARE COMMAND ==============
 const shareCmd = program
     .command('share')
-    .description('🔗 Share files via temporary download links');
+    .description('Share files via temporary download links');
 
 shareCmd
     .command('create <file>')
@@ -2213,13 +2140,9 @@ shareCmd
     .option('--host <host>', 'HTTP server bind address (default 127.0.0.1; use 0.0.0.0 for LAN)', '127.0.0.1')
     .option('-p, --password <password>', 'Encryption password')
     .action(async (file, options) => {
-        console.log(chalk.cyan('\n🔗 Creating share link...\n'));
-
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
         const config = resolveConfig(rawConfig, password);
-
-        const spinner = ora('Setting up...').start();
 
         try {
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
@@ -2227,7 +2150,7 @@ shareCmd
 
             const fileRecord = db.findByHash(file) || db.findByName(file);
             if (!fileRecord) {
-                spinner.fail(`File not found: ${file}`);
+                ui.fail(`File not found: ${file}`);
                 process.exit(1);
             }
 
@@ -2255,31 +2178,29 @@ shareCmd
             await server.initialize();
             await server.start();
 
-            spinner.succeed('Share server running!');
-
-            console.log(chalk.cyan('\n📎 Share Links:\n'));
-            console.log(`  ${chalk.white('Local:')}    ${chalk.green(`http://localhost:${port}/d/${token}`)}`);
-            if (options.host && options.host !== '127.0.0.1' && options.host !== 'localhost') {
-                console.log(`  ${chalk.white('Network:')}  ${chalk.green(`http://${options.host === '0.0.0.0' ? '<your-lan-ip>' : options.host}:${port}/d/${token}`)}`);
-                if (options.host === '0.0.0.0') {
-                    console.log(chalk.yellow('  ⚠ Bound to all interfaces — anyone on your network can fetch this link until it expires.'));
-                }
-            } else {
-                console.log(chalk.dim('  (LAN sharing disabled — bound to localhost. Re-run with --host 0.0.0.0 to share on your network.)'));
+            const open = options.host && options.host !== '127.0.0.1' && options.host !== 'localhost';
+            const address = options.host === '0.0.0.0' ? '<your-lan-ip>' : options.host;
+            ui.print();
+            ui.files([fileRecord], () => [`${ui.count(maxDownloads, 'download')} within ${options.expire}`]);
+            ui.print();
+            ui.facts([
+                ['this computer', `http://localhost:${port}/d/${token}`],
+                ...(open ? [['your network', `http://${address}:${port}/d/${token}`]] : [])
+            ]);
+            ui.print();
+            if (options.host === '0.0.0.0') {
+                ui.warn('Anyone on your network can fetch this link until it expires.');
+            } else if (!open) {
+                ui.note('Only this computer can open it. Use --host 0.0.0.0 to share it on your network.');
             }
-            console.log();
-            console.log(chalk.dim(`  File:       ${fileRecord.filename}`));
-            console.log(chalk.dim(`  Expires:    ${options.expire}`));
-            console.log(chalk.dim(`  Downloads:  ${maxDownloads} max`));
-            console.log(chalk.dim(`  Token:      ${token.substring(0, 8)}...`));
-            console.log();
-            console.log(chalk.yellow('Press Ctrl+C to stop the share server'));
+            ui.note('The link works while this runs. Ctrl+C stops it.');
+            ui.note(`To cancel the link for good: tas share revoke ${token.substring(0, 8)}`);
 
             // Handle graceful shutdown
             const cleanup = async () => {
-                console.log(chalk.dim('\n\nStopping share server...'));
+                ui.print();
                 await server.stop();
-                console.log(chalk.green('✓ Share server stopped'));
+                ui.done('Sharing stopped');
                 process.exit(0);
             };
 
@@ -2290,7 +2211,7 @@ shareCmd
             await new Promise(() => { });
 
         } catch (err) {
-            spinner.fail(`Share failed: ${err.message}`);
+            ui.fail(`Share failed: ${err.message}`);
             process.exit(1);
         }
     });
@@ -2306,32 +2227,27 @@ shareCmd
             // Clean expired first
             const cleaned = db.cleanExpiredShares();
             if (cleaned > 0) {
-                console.log(chalk.dim(`  (${cleaned} expired shares cleaned)`));
+                ui.note(`${ui.count(cleaned, 'expired link')} removed`);
             }
 
             const shares = db.listShares();
 
             if (shares.length === 0) {
-                console.log(chalk.yellow('\n📭 No active shares. Use `tas share create <file>` to create one.\n'));
+                ui.say('No active shares. Use `tas share create <file>` to create one.');
             } else {
-                console.log(chalk.cyan(`\n🔗 Active Shares (${shares.length})\n`));
-
-                for (const share of shares) {
-                    const expired = new Date(share.expires_at) < new Date();
-                    const status = expired
-                        ? chalk.red('expired')
-                        : chalk.green('active');
-
-                    console.log(`  ${chalk.blue('●')} ${share.filename}`);
-                    console.log(chalk.dim(`    Token: ${share.token.substring(0, 8)}...  Status: ${status}  Downloads: ${share.download_count}/${share.max_downloads}`));
-                    console.log(chalk.dim(`    Expires: ${new Date(share.expires_at).toLocaleString()}`));
-                }
-                console.log();
+                const hashes = new Map(db.listAll().map(file => [file.id, file.hash]));
+                ui.title(ui.count(shares.length, 'shared file'));
+                ui.files(shares.map(share => ({ ...share, hash: hashes.get(share.file_id) })), share => [
+                    share.token.substring(0, 8),
+                    `${share.download_count} of ${ui.count(share.max_downloads, 'download')}`,
+                    `until ${ui.when(new Date(share.expires_at))}`
+                ]);
+                ui.print();
             }
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -2349,16 +2265,16 @@ shareCmd
             const match = shares.find(s => s.token === token || s.token.startsWith(token));
 
             if (!match) {
-                console.log(chalk.red(`✗ Share not found: ${token}`));
+                ui.fail(`Share not found: ${token}`);
                 process.exit(1);
             }
 
             db.revokeShare(match.token);
-            console.log(chalk.green(`✓ Revoked share for "${match.filename}"`));
+            ui.done(`Revoked share for "${match.filename}"`);
 
             db.close();
         } catch (err) {
-            console.error(chalk.red('Error:'), err.message);
+            ui.fail(err.message);
             process.exit(1);
         }
     });
@@ -2366,16 +2282,20 @@ shareCmd
 // ============== DOCTOR COMMAND ==============
 program
     .command('doctor')
-    .description('🩺 Run self-diagnostics and check system health')
+    .description('Run self-diagnostics and check system health')
     .option('-p, --password <password>', 'Encryption password (to verify every configured Telegram bot)')
     .action(async (options) => {
-        console.log(chalk.cyan('\n🩺 TAS Doctor — System Health Check\n'));
+        ui.title('Check-up', `tas ${VERSION}`);
 
         const checks = [];
         let configuredBots = [];
-        const ok = (label) => { checks.push({ label, status: 'ok' }); console.log(chalk.green(`  ✓ ${label}`)); };
-        const warn = (label, detail) => { checks.push({ label, status: 'warn', detail }); console.log(chalk.yellow(`  ⚠ ${label}`) + chalk.dim(` — ${detail}`)); };
-        const fail = (label, detail) => { checks.push({ label, status: 'fail', detail }); console.log(chalk.red(`  ✗ ${label}`) + chalk.dim(` — ${detail}`)); };
+        const report = (status, label, detail) => {
+            checks.push({ label, status, detail });
+            ui.check(status, label, detail);
+        };
+        const ok = label => report('ok', label);
+        const warn = (label, detail) => report('warn', label, detail);
+        const fail = (label, detail) => report('fail', label, detail);
 
         // 1. Check Node.js version
         const nodeVer = process.versions.node;
@@ -2423,7 +2343,7 @@ program
                 const db = new FileIndex(dbPath);
                 db.init();
                 const stats = db.getStats();
-                ok(`Database: ${stats.file_count} files, ${formatBytes(stats.total_original)} total`);
+                ok(`Database: ${stats.file_count} files, ${ui.bytes(stats.total_original)} total`);
                 const integrity = db.getFileIntegritySummary();
                 const zeroChunkFiles = Number(integrity.zero_chunk_files || 0);
                 const incompleteFiles = Number(integrity.incomplete_files || 0);
@@ -2532,11 +2452,11 @@ program
         // Summary
         const fails = checks.filter(c => c.status === 'fail').length;
         const warns = checks.filter(c => c.status === 'warn').length;
-        console.log();
-        if (fails > 0) console.log(chalk.red(`  ${fails} issue(s) found. Please fix them above.`));
-        else if (warns > 0) console.log(chalk.yellow(`  ${warns} warning(s). System is functional.`));
-        else console.log(chalk.green('  ✨ All systems go! TAS is healthy.'));
-        console.log();
+        ui.print();
+        if (fails > 0) ui.say(`${ui.count(fails, 'problem')} to fix${warns > 0 ? `, ${ui.count(warns, 'warning')}` : ''}.`);
+        else if (warns > 0) ui.say(`TAS works. ${ui.count(warns, 'warning')}.`);
+        else ui.say('Everything works.');
+        ui.print();
     });
 
 program.parse();

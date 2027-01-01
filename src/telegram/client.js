@@ -16,6 +16,7 @@ import {
     networkErrorCode,
     retryAfterSeconds
 } from './network.js';
+import { notice } from '../utils/ui.js';
 
 const MAX_RETRIES = 5;
 const CONNECT_RETRIES = 3;
@@ -42,7 +43,7 @@ async function withRetry(fn, label = 'operation', { retries = MAX_RETRIES, baseD
 
             const reason = networkErrorCode(err) || `HTTP ${httpStatus(err)}`;
             const sec = (delay / 1000).toFixed(1);
-            console.log(`⏳ ${label} failed: ${reason} (attempt ${attempt + 1}/${retries + 1}), retrying in ${sec}s...`);
+            notice(`${label} failed (${reason}). Trying again in ${sec}s, ${attempt + 1} of ${retries}`);
             await new Promise(r => setTimeout(r, delay));
         }
     }
@@ -77,7 +78,6 @@ export class TelegramClient {
                 retries: CONNECT_RETRIES,
                 baseDelayMs: this.retryDelayMs
             });
-            console.log(`✓ Connected as @${me.username}`);
             return me;
         } catch (err) {
             throw new Error(describeConnectionError(err, this.customApiUrl), { cause: err });

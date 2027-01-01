@@ -4,10 +4,21 @@
  */
 
 import inquirer from 'inquirer';
-import chalk from 'chalk';
 import fs from 'fs';
 import path from 'path';
 import { Encryptor } from '../crypto/encryption.js';
+import * as ui from './ui.js';
+
+/** Ask one question and return the answer. Takes an inquirer question without its name. */
+export async function ask(question) {
+    ui.stopLive();
+    const { answer } = await inquirer.prompt([{ ...question, name: 'answer', theme: ui.promptTheme }]);
+    return answer;
+}
+
+export const confirm = (message, initial = false) => ask({ type: 'confirm', message, default: initial });
+/** What is typed shows as noise, the way everything secret looks in TAS. */
+export const askSecret = (message, validate = () => true) => ask({ type: 'password', message, mask: '▒', validate });
 
 /**
  * Get password from command-line option, environment variable, or interactive prompt
@@ -26,16 +37,7 @@ export async function getPassword(passwordOption, allowCache = true) {
         return process.env.TAS_PASSWORD;
     }
 
-    const { password } = await inquirer.prompt([
-        {
-            type: 'password',
-            name: 'password',
-            message: 'Enter your encryption password:',
-            mask: '*'
-        }
-    ]);
-
-    return password;
+    return askSecret('Password');
 }
 
 /** Read a password from a small owner-only file for services and cron jobs. */
@@ -222,7 +224,7 @@ export function requireConfig(dataDir) {
     const config = loadConfig(dataDir);
     
     if (!config) {
-        console.log(chalk.red('✗ TAS not initialized. Run `tas init` first.'));
+        ui.fail('TAS is not set up yet. Run `tas init` first.');
         process.exit(1);
     }
 
@@ -240,7 +242,7 @@ export async function getAndVerifyPassword(passwordOption, dataDir) {
     const password = await getPassword(passwordOption);
 
     if (!verifyPassword(password, config)) {
-        console.log(chalk.red('✗ Incorrect password'));
+        ui.fail('Incorrect password');
         process.exit(1);
     }
 
