@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-130%20passing-success" alt="130 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-141%20passing-success" alt="141 Tests Passing">
 </p>
 
 <p align="center">
@@ -151,6 +151,7 @@ tas bot list                       # IDs, state, chat, and dependent chunk count
 tas bot disable archive-2          # Stop new writes; old chunks remain readable
 tas bot enable archive-2
 tas bot remove archive-2           # Refuses unless no data depends on it
+tas bot set-token archive-2        # Save a renewed @BotFather token for the same bot
 tas bot endpoint http://127.0.0.1:8081 --password "$TAS_PASSWORD"  # Use a local Bot API server for legacy reads
 ```
 
@@ -373,6 +374,7 @@ tas index backup                  # 🧯 Publish encrypted recovery manifest
 tas index rebuild                 # 🧯 Restore index.db from that manifest
 tas index repair                  # 🧯 Inspect incomplete legacy index records
 tas bot add|list|enable|disable|remove  # 🤖 Manage experimental bot pool
+tas bot set-token [id]           # 🤖 Replace a bot's token (default: primary)
 tas bot endpoint <url>            # 🤖 Set a local Bot API endpoint for legacy reads
 ```
 
@@ -393,7 +395,8 @@ tas sync start                    # Auto-resume pending uploads, then watch
 tas sync start --no-resume        # Start without processing pending uploads
 tas sync start --password-file <path> # Read a private one-line password file
 tas sync pull                     # Download all synced files locally
-tas sync status                   # Show sync queue and status
+tas sync status                   # Show sync queue, tracked and stored counts
+tas sync start --reupload-missing # Upload tracked files whose stored copy is gone
 ```
 
 </details>
@@ -510,7 +513,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 130 tests (crypto, paths, recovery, downloads, FUSE, sync, shares)
+npm test               # Run all 141 tests (crypto, paths, recovery, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 

@@ -71,6 +71,9 @@ export class TelegramPool {
                 return client;
             })();
             this.clientPromises.set(normalizedId, promise);
+            // A long-running sync or mount must be able to reconnect later, so
+            // a failed connection is not remembered.
+            promise.catch(() => this.clientPromises.delete(normalizedId));
         }
         return this.clientPromises.get(normalizedId);
     }

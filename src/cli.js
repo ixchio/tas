@@ -133,6 +133,22 @@ program
 
         const nonInteractive = Boolean(token && presetChatId && password);
 
+        // A second init starts a new config with one bot. Files owned by the
+        // other bots stop being readable, so keep the old config and say so.
+        const previousConfigPath = path.join(DATA_DIR, 'config.json');
+        const replacesConfig = fs.existsSync(previousConfigPath);
+        if (replacesConfig && !nonInteractive) {
+            console.log(chalk.yellow('⚠ TAS is already set up here. Running init again replaces the whole config, including every bot in the pool.'));
+            console.log(chalk.dim('   Connection problem? Run `tas doctor`. New token for the same bot? Run `tas bot set-token`.\n'));
+            const { replace } = await inquirer.prompt([{
+                type: 'confirm',
+                name: 'replace',
+                message: 'Replace the current config?',
+                default: false
+            }]);
+            if (!replace) return;
+        }
+
         if (!nonInteractive) {
             // Get bot token
             console.log(chalk.yellow('📱 First, create a Telegram bot:'));
@@ -217,6 +233,12 @@ program
 
             // Save config (bot token encrypted with user's password)
             const encryptedToken = encryptor.encrypt(Buffer.from(token, 'utf-8')).toString('base64');
+            if (replacesConfig) {
+                const backupPath = `${previousConfigPath}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+                fs.copyFileSync(previousConfigPath, backupPath);
+                fs.chmodSync(backupPath, 0o600);
+                console.log(chalk.dim(`  Previous config kept at ${backupPath}`));
+            }
             saveConfig(DATA_DIR, {
                 bots: [{
                     id: 'primary',
@@ -376,6 +398,51 @@ async function setBotEnabled(id, enabled, options) {
     console.log(chalk.green(`✓ ${enabled ? 'Enabled' : 'Disabled'} bot "${id}"`));
     if (!enabled) console.log(chalk.dim('  Existing chunks remain readable through this bot.'));
 }
+
+botCmd
+    .command('set-token [id]')
+    .description('Replace the token of a configured bot after renewing it in @BotFather')
+    .option('--token <token>', 'New Telegram bot token')
+    .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
+    .action(async (id = 'primary', options) => {
+        const rawConfig = requireConfig(DATA_DIR);
+        const password = await getAndVerifyPassword(options.password, DATA_DIR);
+        const current = resolveConfig(rawConfig, password).bots.find(bot => bot.id === id);
+        if (!current) throw new Error(`Unknown bot ID: ${id}. Run \`tas bot list\` to see the configured bots`);
+
+        let token = options.token;
+        if (!token) {
+            ({ token } = await inquirer.prompt([{
+                type: 'password',
+                name: 'token',
+                message: `Enter the new token for "${id}":`,
+                mask: '*',
+                validate: input => input.includes(':') || 'Invalid token format (should contain :)'
+            }]));
+        }
+        token = token.trim();
+        if (!token.includes(':')) throw new Error('Invalid token format (should contain :)');
+
+        // The number before the colon is the bot's permanent Telegram ID. File
+        // IDs only work for the bot that created them, so another bot's token
+        // here would make this bot's stored files unreadable.
+        if (token.split(':')[0] !== current.botToken.split(':')[0]) {
+            throw new Error(
+                `That token belongs to a different Telegram bot. "${id}" needs a token of the same bot, ` +
+                'because only that bot can read its stored files. Use `tas bot add` to add another bot'
+            );
+        }
+
+        const info = await new TelegramClient(DATA_DIR).initialize(token, current.customApiUrl || null);
+        const config = migrateConfigToV3(rawConfig, password);
+        const bot = config.bots.find(entry => entry.id === id);
+        bot.encryptedBotToken = encryptBotToken(token, password);
+        delete bot.botToken;
+        bot.username = info.username;
+        saveConfig(DATA_DIR, config);
+        console.log(chalk.green(`✓ Saved the new token for "${id}" (@${info.username})`));
+        console.log(chalk.dim('  Restart a running `tas sync` or `tas mount` so it uses the new token.'));
+    });
 
 botCmd
     .command('enable <id>')
@@ -1242,7 +1309,16 @@ syncCmd
                     const states = db.getFolderSyncStates(folder.id);
                     const status = folder.enabled ? chalk.green('enabled') : chalk.dim('disabled');
                     console.log(`  ${chalk.blue('●')} ${folder.local_path}`);
-                    console.log(chalk.dim(`    Status: ${status} | Files tracked: ${states.length}`));
+                    const unstored = db.getUnstoredSyncPaths(folder.id);
+                    console.log(chalk.dim(
+                        `    Status: ${status} | Files tracked: ${states.length} | Stored: ${states.length - unstored.length}`
+                    ));
+                    if (unstored.length > 0) {
+                        console.log(chalk.yellow(`    ⚠ ${unstored.length} tracked file(s) have no stored copy:`));
+                        for (const file of unstored.slice(0, 10)) console.log(chalk.dim(`      ${file}`));
+                        if (unstored.length > 10) console.log(chalk.dim(`      … and ${unstored.length - 10} more`));
+                        console.log(chalk.dim('      Sync skips these. To upload them again: `tas sync start --reupload-missing`'));
+                    }
                 }
                 console.log();
             }
@@ -1271,6 +1347,7 @@ syncCmd
     .option('--password-file <path>', 'Read the encryption password from a private file')
     .option('-l, --limit <limit>', 'Bandwidth limit (e.g. 500k, 1m)')
     .option('--no-resume', 'Skip automatic recovery of interrupted uploads')
+    .option('--reupload-missing', 'Upload tracked files again when their stored copy is gone')
     .action(async (options) => {
         console.log(chalk.cyan('\n🔄 Starting folder sync...\n'));
 
@@ -1318,7 +1395,8 @@ syncCmd
                 password,
                 config,
                 limitRate,
-                autoResume: options.resume
+                autoResume: options.resume,
+                reuploadMissing: options.reuploadMissing
             });
 
             await syncEngine.initialize();
@@ -1330,6 +1408,10 @@ syncCmd
 
             syncEngine.on('sync-complete', ({ folder, uploaded, skipped }) => {
                 console.log(chalk.green(`✓ Synced: ${uploaded} uploaded, ${skipped} unchanged`));
+            });
+
+            syncEngine.on('reupload-missing', ({ count }) => {
+                console.log(chalk.cyan(`↻ ${count} tracked file(s) have no stored copy; uploading the ones still in this folder`));
             });
 
             syncEngine.on('scan-progress', (progress) => {
@@ -2094,6 +2176,14 @@ program
                 } else {
                     ok('Chunk sizes are hosted Bot API round-trip safe');
                 }
+                const configuredIds = new Set(configuredBots.map(bot => bot.id));
+                for (const owner of db.getChunkOwners()) {
+                    if (configuredBots.length === 0 || configuredIds.has(owner.bot_id)) continue;
+                    fail(
+                        `${owner.count} stored chunk(s) belong to bot "${owner.bot_id}", which is not configured`,
+                        `Their files cannot be read. Add the same Telegram bot back with \`tas bot add --name ${owner.bot_id}\`.`
+                    );
+                }
                 db.close();
             } catch (e) {
                 fail('Database error', e.message);
@@ -2137,15 +2227,17 @@ program
             const pw = options.password || process.env.TAS_PASSWORD;
             if (!cfgRaw) {
                 warn('Telegram connectivity not checked', 'Run `tas init` first');
-            } else if (cfgRaw.botToken) {
-                const client = new TelegramClient(DATA_DIR);
-                const me = await client.initialize(cfgRaw.botToken);
-                ok(`Telegram connectivity: OK (@${me.username})`);
-            } else if ((cfgRaw.encryptedBotToken || Array.isArray(cfgRaw.bots)) && pw) {
-                const cfg = resolveConfig(cfgRaw, pw);
-                const client = new TelegramPool(DATA_DIR, cfg.bots);
-                await client.initialize();
-                ok(`Telegram connectivity: ${cfg.bots.length}/${cfg.bots.length} bot(s) OK`);
+            } else if (cfgRaw.botToken || pw) {
+                if (!cfgRaw.botToken && !verifyPassword(pw, cfgRaw)) throw new Error('Incorrect password');
+                const { bots } = resolveConfig(cfgRaw, pw);
+                for (const bot of bots) {
+                    try {
+                        const me = await new TelegramClient(DATA_DIR).initialize(bot.botToken, bot.customApiUrl || null);
+                        ok(`Telegram connectivity: "${bot.id}" OK (@${me.username})`);
+                    } catch (e) {
+                        fail(`Telegram connectivity: "${bot.id}" failed`, e.message);
+                    }
+                }
             } else {
                 warn('Telegram connectivity not checked', 'Set TAS_PASSWORD or use --password to verify');
             }
