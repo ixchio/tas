@@ -2,6 +2,21 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [Unreleased]
+
+### Added — Time travel
+- **`tas mount <path> --at "last tuesday"`** — opens everything as it was at a past moment, as a read-only folder. `tas list` and `tas pull` take `--at` too.
+- **`tas restore <path>`** — brings back a deleted file or folder, or with `--at` an older version, without uploading anything. `-o <folder>` downloads the old files instead.
+- **`tas history [path]`** — shows old versions. `tas history off` stops keeping them and `tas history clear` forgets them.
+- **History in the recovery manifest** — `tas index rebuild` brings old versions back as well. If they do not all fit, the oldest are left out first and `tas doctor` says so.
+
+### Changed
+- **Old versions are kept by default** — overwriting a file, or deleting it through a mount, no longer deletes its Telegram messages. `tas delete --hard` erases a file with its old versions.
+- **Refused deletions are reported** — Telegram does not let bots delete messages older than 48 hours. TAS used to ignore that silently.
+
+### Fixed
+- **Failed rename onto an existing file** — if the recovery manifest could not be updated, the overwritten file was lost. Both files are now put back.
+
 ## [3.2.0] - 2027-01-01
 
 ### Fixed — Telegram connection failures (#8)

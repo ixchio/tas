@@ -34,7 +34,8 @@ import path from 'path';
 import os from 'os';
 import { HOSTED_BOT_API_DOWNLOAD_LIMIT } from './utils/chunk-readability.js';
 import { clearPendingUploads, resumePendingUploads } from './uploads/resume.js';
-import { resolveLogicalPath } from './utils/logical-path.js';
+import { normalizeLogicalPath, resolveLogicalPath } from './utils/logical-path.js';
+import { fromIndexTime, keepsHistory, parseMoment, recordsUnder, toIndexTime } from './utils/history.js';
 import { acquireSyncLock, readSyncLock } from './sync/process-lock.js';
 
 const DATA_DIR = process.env.TAS_DATA_DIR || path.join(os.homedir(), '.tas');
@@ -233,7 +234,9 @@ program
 
             // Save config (bot token encrypted with user's password)
             const encryptedToken = encryptor.encrypt(Buffer.from(token, 'utf-8')).toString('base64');
+            let keepHistory = true;
             if (replacesConfig) {
+                try { keepHistory = keepsHistory(loadConfig(DATA_DIR)); } catch { /* unreadable old config */ }
                 const backupPath = `${previousConfigPath}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
                 fs.copyFileSync(previousConfigPath, backupPath);
                 fs.chmodSync(backupPath, 0o600);
@@ -252,7 +255,9 @@ program
                 passwordHash: encryptor.getPasswordHash(),
                 username: userInfo.username,
                 createdAt: new Date().toISOString(),
-                configVersion: 3
+                configVersion: 3,
+                // Someone who turned history off must not get it back by re-running init.
+                ...(keepHistory ? {} : { history: false })
             });
 
             // Initialize database
@@ -758,6 +763,7 @@ program
     .command('pull <identifier> [output]')
     .description('Download a file from Telegram storage (by filename or hash)')
     .option('-o, --output <path>', 'Output path for the file')
+    .option('--at <when>', 'Download the file as it was then, e.g. "yesterday" or "2026-12-24 18:30"')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (identifier, output, options) => {
         const spinner = ora('Looking up file...').start();
@@ -769,9 +775,20 @@ program
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
             db.init();
 
-            let fileRecord = db.findByHash(identifier) || db.findByName(identifier);
+            let fileRecord;
+            if (options.at) {
+                const moment = resolveMoment(db, options.at);
+                fileRecord = findRecord(db.listFilesAt(moment.at), identifier);
+                spinner.stop();
+                printMoment(moment);
+            } else {
+                fileRecord = db.findByHash(identifier) || db.findByName(identifier);
+            }
             if (!fileRecord) {
-                spinner.fail(`File not found: ${identifier}`);
+                spinner.fail(`File not found: ${identifier}${options.at ? ` (${options.at})` : ''}`);
+                if (!options.at && findRecord(db.listVersions(), identifier)) {
+                    console.log(chalk.dim(`  An old version exists. See it with \`tas history "${identifier}"\`.`));
+                }
                 db.close();
                 process.exit(1);
             }
@@ -826,13 +843,16 @@ program
     .alias('ls')
     .description('List all stored files')
     .option('-l, --long', 'Show detailed information')
+    .option('--at <when>', 'List the files as they were then, e.g. "last tuesday"')
     .option('--json', 'Output as JSON (for scripting)')
     .action(async (options) => {
         try {
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
             db.init();
 
-            const files = db.listAll();
+            const moment = options.at ? resolveMoment(db, options.at) : null;
+            const files = moment ? db.listFilesAt(moment.at) : db.listAll();
+            if (moment && !options.json) printMoment(moment);
 
             if (options.json) {
                 console.log(JSON.stringify(files, null, 2));
@@ -841,7 +861,9 @@ program
             }
 
             if (files.length === 0) {
-                console.log(chalk.yellow('\n📭 No files stored yet. Use `tas push <file>` to upload.\n'));
+                console.log(chalk.yellow(moment
+                    ? '\n📭 No files were stored at that time.\n'
+                    : '\n📭 No files stored yet. Use `tas push <file>` to upload.\n'));
                 db.close();
                 return;
             }
@@ -878,8 +900,8 @@ program
 program
     .command('delete <identifier>')
     .alias('rm')
-    .description('Remove a file from the index (optionally from Telegram too)')
-    .option('--hard', 'Also delete from Telegram')
+    .description('Remove a file (it stays restorable while history is on)')
+    .option('--hard', 'Also erase its old versions and delete the Telegram messages')
     .option('-p, --password <password>', 'Encryption password (or TAS_PASSWORD)')
     .action(async (identifier, options) => {
         try {
@@ -892,17 +914,20 @@ program
                 process.exit(1);
             }
 
-            if (!options.hard) {
+            const keepHistory = keepsHistory(requireConfig(DATA_DIR));
+            if (!options.hard && keepHistory) {
+                console.log(chalk.yellow(`  Note: you can bring it back later with \`tas restore "${fileRecord.filename}"\`. Use --hard to erase it and its old versions.`));
+            } else if (!options.hard) {
                 console.log(chalk.yellow('  Note: default delete removes the local index entry only — the encrypted copy stays on Telegram. Use --hard to also delete the Telegram message.'));
             } else {
-                console.log(chalk.yellow('  Note: --hard deletes the Telegram message, but Telegram may retain the underlying file blob (file_id can outlive the message). Treat as best-effort, not cryptographic erasure.'));
+                console.log(chalk.yellow('  Note: --hard deletes the Telegram message, but Telegram refuses to let bots delete messages older than 48 hours and may retain the underlying file blob (file_id can outlive the message). Treat as best-effort, not cryptographic erasure.'));
             }
 
             const { confirm } = await inquirer.prompt([
                 {
                     type: 'confirm',
                     name: 'confirm',
-                    message: `Delete "${fileRecord.filename}" from index${options.hard ? ' and Telegram message' : ' (Telegram copy retained)'}?`,
+                    message: `Delete "${fileRecord.filename}" from index${options.hard ? ', its old versions and the Telegram messages' : ' (Telegram copy retained)'}?`,
                     default: false
                 }
             ]);
@@ -913,9 +938,10 @@ program
                 const config = resolveConfig(rawConfig, password);
                 warnIfMultiBot(config);
                 const client = new TelegramPool(DATA_DIR, config.bots);
-                const chunks = db.getChunks(fileRecord.id);
                 const before = db.exportManifest({ includeShares: true });
-                db.delete(fileRecord.id);
+                let erasable = [];
+                if (options.hard) erasable = db.purgeFile(fileRecord.id);
+                else db.retireFile(fileRecord.id, { reason: 'deleted', keepHistory });
 
                 try {
                     await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: client });
@@ -924,17 +950,248 @@ program
                     throw new Error(`Delete rolled back because the recovery manifest could not be updated: ${error.message}`);
                 }
 
-                if (options.hard) {
-                    for (const chunk of chunks) {
-                        await client.deleteMessage(chunk.message_id, chunk.bot_id || null);
-                    }
-                }
+                await deleteMessages(client, erasable);
                 console.log(chalk.green(`✓ Removed "${fileRecord.filename}"`));
             }
 
         } catch (err) {
             console.error(chalk.red('Error deleting file:'), err.message);
             process.exit(1);
+        }
+    });
+
+// ============== TIME TRAVEL ==============
+
+/** Turn --at text into an index time, and note whether history reaches that far back. */
+function resolveMoment(db, text) {
+    const date = parseMoment(text);
+    const at = toIndexTime(date);
+    const completeSince = db.getHistoryCompleteSince();
+    return { at, date, completeSince, complete: at >= completeSince };
+}
+
+function printMoment(moment) {
+    console.log(chalk.cyan(`\n🕰  As it was on ${moment.date.toLocaleString()}`));
+    if (!moment.complete) {
+        console.log(chalk.yellow(
+            `⚠ History is only complete since ${fromIndexTime(moment.completeSince).toLocaleString()}. ` +
+            'Files changed or deleted before that may be missing here.'
+        ));
+    }
+}
+
+/** Same matching order as `tas pull`: exact hash, hash prefix, exact name, part of a name. */
+function findRecord(records, identifier) {
+    const needle = identifier.toLowerCase();
+    return records.find(record => record.hash === identifier) ||
+        records.find(record => record.hash.startsWith(identifier)) ||
+        records.find(record => record.filename === identifier) ||
+        records.find(record => record.filename.toLowerCase().includes(needle));
+}
+
+/** Delete messages and say how many Telegram refused (bots cannot delete after 48 hours). */
+async function deleteMessages(pool, chunks) {
+    let refused = 0;
+    for (const chunk of chunks) {
+        let deleted = false;
+        try { deleted = await pool.deleteMessage(chunk.message_id, chunk.bot_id || null); } catch { }
+        if (!deleted) refused++;
+    }
+    if (refused > 0) {
+        console.log(chalk.yellow(
+            `⚠ Telegram kept ${refused} of ${chunks.length} encrypted message(s). Bots cannot delete messages older than 48 hours; ` +
+            'delete them in the bot\'s chat if you want them gone.'
+        ));
+    }
+}
+
+async function openVault(passwordOption) {
+    const rawConfig = requireConfig(DATA_DIR);
+    const password = await getAndVerifyPassword(passwordOption, DATA_DIR);
+    const config = resolveConfig(rawConfig, password);
+    warnIfMultiBot(config);
+    return { password, config, pool: new TelegramPool(DATA_DIR, config.bots) };
+}
+
+program
+    .command('restore <path>')
+    .description('Bring back a file or folder from the past without uploading it again ("/" is everything)')
+    .option('--at <when>', 'The moment to go back to. Without it, only deleted files come back')
+    .option('-o, --output <folder>', 'Download the old files into this folder and leave the storage as it is')
+    .option('-p, --password <password>', 'Encryption password (or TAS_PASSWORD)')
+    .action(async (target, options) => {
+        const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+        try {
+            const rawConfig = requireConfig(DATA_DIR);
+            db.init();
+            const logical = normalizeLogicalPath(target, { allowRoot: true });
+            const moment = options.at ? resolveMoment(db, options.at) : null;
+            if (moment) printMoment(moment);
+            const records = recordsUnder(moment ? db.listFilesAt(moment.at) : db.listDeleted(), logical);
+
+            if (records.length === 0) {
+                if (moment) throw new Error(`Nothing was stored at "${target}" at that time`);
+                if (recordsUnder(db.listAll(), logical).length > 0) {
+                    throw new Error(`Nothing deleted at "${target}". To go back to an older version, add --at, e.g. --at yesterday`);
+                }
+                throw new Error(`No deleted file found at "${target}". \`tas history\` lists what can be restored`);
+            }
+
+            const { password, config, pool } = await openVault(options.password);
+
+            if (options.output) {
+                let failed = 0;
+                for (const record of records) {
+                    const spinner = ora(`Downloading ${record.filename}...`).start();
+                    try {
+                        const outputPath = resolveLogicalPath(options.output, record.filename);
+                        await retrieveFile(record, { password, dataDir: DATA_DIR, outputPath, config, telegramPool: pool });
+                        spinner.succeed(outputPath);
+                    } catch (error) {
+                        failed++;
+                        spinner.fail(`${record.filename}: ${error.message}`);
+                    }
+                }
+                console.log(chalk.cyan(`\n${records.length - failed} downloaded, ${failed} failed\n`));
+                if (failed > 0) process.exitCode = 1;
+                return;
+            }
+
+            const before = db.exportManifest({ includeShares: true });
+            const { restored, unchanged } = db.restoreRecords(records, { keepHistory: keepsHistory(rawConfig) });
+            if (restored.length > 0) {
+                try {
+                    await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: pool });
+                } catch (error) {
+                    db.importManifest(before);
+                    throw new Error(`Restore rolled back because the recovery manifest could not be updated: ${error.message}`);
+                }
+            }
+            for (const filename of restored.slice(0, 20)) console.log(`  ${chalk.green('↩')} ${filename}`);
+            if (restored.length > 20) console.log(chalk.dim(`  … and ${restored.length - 20} more`));
+            console.log(chalk.green(`✓ Restored ${restored.length} file(s)`) +
+                (unchanged.length > 0 ? chalk.dim(`, ${unchanged.length} already the same`) : ''));
+        } catch (error) {
+            console.error(chalk.red('✗ Restore failed:'), error.message);
+            process.exitCode = 1;
+        } finally {
+            db.close();
+        }
+    });
+
+const historyCmd = program
+    .command('history [path]')
+    .description('Show old versions of a file, or what changed recently')
+    .option('--json', 'Output as JSON (for scripting)')
+    .action(async (target, options) => {
+        const rawConfig = requireConfig(DATA_DIR);
+        const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+        db.init();
+        try {
+            const all = db.listVersions();
+            let versions = all;
+            if (target) {
+                const logical = normalizeLogicalPath(target, { allowRoot: true });
+                versions = recordsUnder(all, logical);
+                if (versions.length === 0) {
+                    const match = findRecord(all, target);
+                    if (match) versions = all.filter(version => version.filename === match.filename);
+                }
+            }
+            if (options.json) {
+                console.log(JSON.stringify(versions, null, 2));
+                return;
+            }
+
+            const stats = db.getHistoryStats();
+            console.log(chalk.cyan(`\n🕰  ${target ? `Old versions of ${target}` : 'Recent changes'}\n`));
+            if (versions.length === 0) console.log(chalk.dim('  No old versions yet.'));
+            for (const version of versions.slice(0, 30)) {
+                console.log(
+                    `  ${chalk.blue('●')} ${version.filename} ${chalk.dim(`(${formatBytes(version.original_size)})`)}\n` +
+                    chalk.dim(`      ${fromIndexTime(version.since).toLocaleString()} → ${version.reason} ${fromIndexTime(version.removed_at).toLocaleString()}`)
+                );
+            }
+            if (versions.length > 30) console.log(chalk.dim(`  … and ${versions.length - 30} more (use --json for all)`));
+            console.log(chalk.dim(`\n  ${stats.versions} old version(s), ${formatBytes(stats.bytes)} extra on Telegram. Complete since ${fromIndexTime(stats.completeSince).toLocaleString()}.`));
+            if (!keepsHistory(rawConfig)) console.log(chalk.yellow('  History is off, so new changes are not kept. Turn it on with `tas history on`.'));
+            console.log();
+        } finally {
+            db.close();
+        }
+    });
+
+for (const [name, enabled, description] of [
+    ['on', true, 'Keep old versions when files change or are deleted (default)'],
+    ['off', false, 'Stop keeping old versions; the ones already kept stay until `tas history clear`']
+]) {
+    historyCmd.command(name).description(description).action(async () => {
+        const rawConfig = requireConfig(DATA_DIR);
+        if (keepsHistory(rawConfig) === enabled) {
+            console.log(chalk.dim(`History is already ${name}`));
+            return;
+        }
+        if (enabled) {
+            // Changes made while it was off were not recorded.
+            const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+            db.init();
+            db.setHistoryCompleteSince();
+            db.close();
+            delete rawConfig.history;
+        } else {
+            rawConfig.history = false;
+        }
+        saveConfig(DATA_DIR, rawConfig);
+        console.log(chalk.green(`✓ History is ${name}`) + chalk.dim(' (restart a running `tas sync start` or `tas mount` to apply it there)'));
+    });
+}
+
+historyCmd
+    .command('clear [path]')
+    .description('Forget old versions for good: all of them, or those of one file or folder')
+    .option('--older-than <age>', 'Only versions that ended before this, e.g. "90 days"')
+    .option('--yes', 'Skip the confirmation')
+    .option('-p, --password <password>', 'Encryption password (or TAS_PASSWORD)')
+    .action(async (target, options) => {
+        const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+        try {
+            requireConfig(DATA_DIR);
+            db.init();
+            const before = options.olderThan ? toIndexTime(parseMoment(options.olderThan)) : null;
+            const pathPrefix = target ? normalizeLogicalPath(target) : null;
+            const affected = recordsUnder(db.listVersions(), pathPrefix || '')
+                .filter(version => before === null || version.removed_at <= before).length;
+            if (affected === 0) {
+                console.log(chalk.dim('No old versions to clear'));
+                return;
+            }
+            if (!options.yes) {
+                if (!process.stdin.isTTY) throw new Error('Clearing history without a terminal needs --yes');
+                const { confirmed } = await inquirer.prompt([{
+                    type: 'confirm',
+                    name: 'confirmed',
+                    message: `Forget ${affected} old version(s)? This cannot be undone. Current files are not touched.`,
+                    default: false
+                }]);
+                if (!confirmed) return;
+            }
+
+            const { password, config, pool } = await openVault(options.password);
+            const snapshot = db.exportManifest({ includeShares: true });
+            const { versions, chunks } = db.clearVersions({ before, pathPrefix });
+            try {
+                await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: pool });
+            } catch (error) {
+                db.importManifest(snapshot);
+                throw new Error(`Nothing was cleared because the recovery manifest could not be updated: ${error.message}`);
+            }
+            await deleteMessages(pool, chunks);
+            console.log(chalk.green(`✓ Forgot ${versions} old version(s)`));
+        } catch (error) {
+            console.error(chalk.red('✗ Clear failed:'), error.message);
+            process.exitCode = 1;
+        } finally {
+            db.close();
         }
     });
 
@@ -964,6 +1221,7 @@ program
         const storedSize = files.reduce((acc, f) => acc + f.stored_size, 0);
         const savings = totalSize > 0 ? Math.round((1 - storedSize / totalSize) * 100) : 0;
         const bots = getBotEntries(config);
+        const history = { enabled: keepsHistory(config), ...db.getHistoryStats() };
 
         if (options.json) {
             console.log(JSON.stringify({
@@ -977,6 +1235,7 @@ program
                 totalSize,
                 storedSize,
                 savingsPercent: savings,
+                history,
                 dataDir: DATA_DIR
             }, null, 2));
             db.close();
@@ -992,6 +1251,7 @@ program
         console.log(`  Files stored: ${chalk.white(files.length)}`);
         console.log(`  Total size: ${chalk.white(formatBytes(totalSize))}`);
         console.log(`  Compressed: ${chalk.white(formatBytes(storedSize))} ${chalk.dim(`(${savings}% saved)`)}`);
+        console.log(`  History: ${history.enabled ? chalk.white('on') : chalk.yellow('off')}${chalk.dim(`, ${history.versions} old version(s), ${formatBytes(history.bytes)} extra`)}`);
         console.log();
         db.close();
     });
@@ -1002,7 +1262,18 @@ program
     .description('🔥 Mount Telegram storage as a local folder (Linux FUSE or current macFUSE)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .option('--allow-other', 'Allow other local users and services such as Samba to access the mount')
+    .option('--at <when>', 'Mount everything read-only as it was then, e.g. "last tuesday" or "2026-12-24 18:30"')
     .action(async (mountpoint, options) => {
+        // Check the time before asking for a password.
+        let moment = null;
+        if (options.at) {
+            requireConfig(DATA_DIR);
+            const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+            db.init();
+            moment = resolveMoment(db, options.at);
+            db.close();
+        }
+
         console.log(chalk.cyan('\n🗂️  Mounting Telegram as filesystem...\n'));
 
         const rawConfig = requireConfig(DATA_DIR);
@@ -1023,7 +1294,8 @@ program
                 password,
                 config,
                 mountPoint: absMount,
-                allowOther: options.allowOther
+                allowOther: options.allowOther,
+                at: moment?.at
             });
 
             await tfs.initialize();
@@ -1031,12 +1303,17 @@ program
 
             spinner.succeed(`Mounted at ${chalk.green(absMount)}`);
 
-            console.log(chalk.cyan('\n📁 Telegram storage is now a folder!\n'));
-            console.log(chalk.dim('   Commands you can use:'));
-            console.log(chalk.dim(`   ls ${absMount}          # List files`));
-            console.log(chalk.dim(`   cp file.pdf ${absMount}/  # Upload`));
-            console.log(chalk.dim(`   cat ${absMount}/file.txt  # Read`));
-            console.log(chalk.dim(`   rm ${absMount}/file.pdf   # Delete`));
+            if (moment) {
+                printMoment(moment);
+                console.log(chalk.dim('   This folder is read-only. Copy out what you need, or use `tas restore`.'));
+            } else {
+                console.log(chalk.cyan('\n📁 Telegram storage is now a folder!\n'));
+                console.log(chalk.dim('   Commands you can use:'));
+                console.log(chalk.dim(`   ls ${absMount}          # List files`));
+                console.log(chalk.dim(`   cp file.pdf ${absMount}/  # Upload`));
+                console.log(chalk.dim(`   cat ${absMount}/file.txt  # Read`));
+                console.log(chalk.dim(`   rm ${absMount}/file.pdf   # Delete`));
+            }
             console.log();
             if (options.allowOther) {
                 console.log(chalk.yellow('Shared access is enabled; Unix file permissions still apply'));
@@ -2182,6 +2459,13 @@ program
                     fail(
                         `${owner.count} stored chunk(s) belong to bot "${owner.bot_id}", which is not configured`,
                         `Their files cannot be read. Add the same Telegram bot back with \`tas bot add --name ${owner.bot_id}\`.`
+                    );
+                }
+                const leftOut = loadConfig(DATA_DIR)?.remoteManifest?.versionsLeftOut || 0;
+                if (leftOut > 0) {
+                    warn(
+                        `${leftOut} old version(s) did not fit in the recovery manifest`,
+                        'Current files are safe. These old versions are lost if index.db is lost. Trim with `tas history clear --older-than "90 days"`.'
                     );
                 }
                 db.close();

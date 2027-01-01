@@ -171,6 +171,64 @@ export class FileIndex {
       this.db.exec('ALTER TABLE pending_uploads ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0');
     }
     this._removeLegacyPendingHashConstraint();
+    this._createHistoryTables();
+  }
+
+  /**
+   * File history. Superseded, renamed and deleted records move into these
+   * tables instead of being dropped, so a past state can be listed, mounted or
+   * restored. They are separate from `files` on purpose: every existing query
+   * keeps seeing only the current files.
+   *
+   * A record was visible at time T when since <= T and removed_at > T. Times
+   * are SQLite UTC strings with one-second resolution.
+   */
+  _createHistoryTables() {
+    // Every command and sync worker opens the index, so take the write lock
+    // only for the one-time upgrade.
+    const ready = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_state'").get();
+    if (ready) return;
+    this.db.transaction(() => {
+      // When the current name/content pair became visible. NULL means created_at.
+      if (!this.db.pragma('table_info(files)').some(column => column.name === 'since')) {
+        this.db.exec('ALTER TABLE files ADD COLUMN since TEXT');
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS file_versions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          filename TEXT NOT NULL,
+          hash TEXT NOT NULL,
+          original_size INTEGER NOT NULL,
+          stored_size INTEGER NOT NULL,
+          chunks INTEGER NOT NULL,
+          compressed INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          since TEXT NOT NULL,
+          removed_at TEXT NOT NULL,
+          reason TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_versions_filename ON file_versions(filename);
+
+        CREATE TABLE IF NOT EXISTS version_chunks (
+          version_id INTEGER NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          message_id TEXT NOT NULL,
+          file_telegram_id TEXT,
+          bot_id TEXT,
+          size INTEGER NOT NULL,
+          PRIMARY KEY (version_id, chunk_index),
+          FOREIGN KEY (version_id) REFERENCES file_versions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_version_chunks_message ON version_chunks(message_id);
+        CREATE INDEX IF NOT EXISTS idx_chunks_message ON chunks(message_id);
+
+        CREATE TABLE IF NOT EXISTS history_state (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO history_state (key, value) VALUES ('complete_since', datetime('now'));
+      `);
+    }).immediate();
   }
 
   /**
@@ -303,21 +361,27 @@ export class FileIndex {
     this.db.prepare('UPDATE shares SET file_id = ? WHERE file_id = ?').run(nextFileId, previousFileId);
   }
 
-  /** Number of chunks that depend on a configured bot. */
+  /** Number of chunks, including kept old versions, that depend on a configured bot. */
   countChunksByBot(botId) {
-    if (botId === 'primary') {
-      return this.db.prepare(`
-        SELECT COUNT(*) AS count FROM chunks WHERE bot_id = ? OR bot_id IS NULL
-      `).get(botId).count;
-    }
-    return this.db.prepare('SELECT COUNT(*) AS count FROM chunks WHERE bot_id = ?').get(botId).count;
+    return this.getChunkOwners().find(owner => owner.bot_id === botId)?.count || 0;
   }
 
-  /** Chunks per owning bot. Legacy chunks without an owner belong to `primary`. */
+  /**
+   * Chunks per owning bot, including kept old versions. Legacy chunks without
+   * an owner belong to `primary`. A chunk shared by a current file and an old
+   * version (after a rename or restore) counts once.
+   */
   getChunkOwners() {
     return this.db.prepare(`
-      SELECT COALESCE(bot_id, 'primary') AS bot_id, COUNT(*) AS count
-      FROM chunks GROUP BY COALESCE(bot_id, 'primary') ORDER BY 1
+      SELECT bot_id, COUNT(*) AS count FROM (
+        SELECT COALESCE(bot_id, 'primary') AS bot_id, message_id FROM chunks
+        UNION ALL
+        SELECT DISTINCT COALESCE(v.bot_id, 'primary'), v.message_id FROM version_chunks v
+        WHERE NOT EXISTS (
+          SELECT 1 FROM chunks c WHERE c.message_id = v.message_id
+            AND COALESCE(c.bot_id, 'primary') = COALESCE(v.bot_id, 'primary')
+        )
+      ) GROUP BY bot_id ORDER BY bot_id
     `).all();
   }
 
@@ -405,6 +469,249 @@ export class FileIndex {
     try { delShares.run(fileId); } catch { /* ignore */ }
     const stmt = this.db.prepare('DELETE FROM files WHERE id = ?');
     stmt.run(fileId);
+  }
+
+  // ============== HISTORY METHODS ==============
+
+  /**
+   * Move a current file into the history and drop it from `files`. Pass
+   * keepHistory: false to only drop it. Tags and shares are removed, so move
+   * them first with repointFileRelations when the path is being replaced.
+   */
+  retireFile(fileId, { reason, keepHistory = true, removedAt = null } = {}) {
+    this.db.transaction(() => {
+      if (keepHistory) this.recordVersion(fileId, { reason, removedAt });
+      this.deleteFileCascade(fileId);
+    })();
+  }
+
+  /** Replace one current file with another that was just added at the same path. */
+  supersedeFile(previousFileId, nextFileId, { keepHistory = true } = {}) {
+    const next = this.db.prepare('SELECT COALESCE(since, created_at) AS since FROM files WHERE id = ?').get(nextFileId);
+    this.repointFileRelations(previousFileId, nextFileId);
+    // Ending the old version exactly when the new one starts leaves no gap.
+    this.retireFile(previousFileId, { reason: 'replaced', keepHistory, removedAt: next.since });
+  }
+
+  /** Copy a current file into the history. Returns null when nothing is worth keeping. */
+  recordVersion(fileId, { reason, removedAt = null }) {
+    const file = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId);
+    const chunks = this.getChunks(fileId);
+    const end = removedAt || this.now();
+    const since = file?.since || file?.created_at;
+    // Incomplete legacy records cannot be read back, and a record that never
+    // lasted a full second can never be seen at any point in time.
+    if (!file || chunks.length === 0 || chunks.length !== file.chunks || since >= end) return null;
+
+    const versionId = this.db.prepare(`
+      INSERT INTO file_versions
+        (filename, hash, original_size, stored_size, chunks, compressed, created_at, since, removed_at, reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      file.filename, file.hash, file.original_size, file.stored_size, file.chunks,
+      file.compressed, file.created_at, since, end, reason
+    ).lastInsertRowid;
+    this.db.prepare(`
+      INSERT INTO version_chunks (version_id, chunk_index, message_id, file_telegram_id, bot_id, size)
+      SELECT ?, chunk_index, message_id, file_telegram_id, bot_id, size FROM chunks WHERE file_id = ?
+    `).run(versionId, fileId);
+    return versionId;
+  }
+
+  /** Rename a current file. The old name stays visible in the past. */
+  renameFile(fileId, filename, { keepHistory = true } = {}) {
+    this.db.transaction(() => {
+      const renamedAt = this.now();
+      if (keepHistory) this.recordVersion(fileId, { reason: 'renamed', removedAt: renamedAt });
+      this.db.prepare('UPDATE files SET filename = ?, since = ? WHERE id = ?').run(filename, renamedAt, fileId);
+    })();
+  }
+
+  now() {
+    return this.db.prepare("SELECT datetime('now')").pluck().get();
+  }
+
+  /**
+   * Chunks from the given list that no current file or kept version uses any
+   * more. Only these may be deleted from Telegram.
+   */
+  unreferencedChunks(chunks) {
+    const used = this.db.prepare(`
+      SELECT 1 FROM chunks WHERE message_id = @message AND COALESCE(bot_id, 'primary') = @bot
+      UNION ALL
+      SELECT 1 FROM version_chunks WHERE message_id = @message AND COALESCE(bot_id, 'primary') = @bot
+      LIMIT 1
+    `);
+    const seen = new Set();
+    return chunks.filter(chunk => {
+      const reference = { message: String(chunk.message_id), bot: chunk.bot_id || 'primary' };
+      const key = `${reference.bot}:${reference.message}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return !used.get(reference);
+    });
+  }
+
+  /** History is only complete from this moment on. */
+  getHistoryCompleteSince() {
+    return this.db.prepare("SELECT value FROM history_state WHERE key = 'complete_since'").pluck().get();
+  }
+
+  setHistoryCompleteSince(value = this.now()) {
+    this.db.prepare(`
+      INSERT INTO history_state (key, value) VALUES ('complete_since', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(value);
+  }
+
+  /**
+   * Every readable file as it was at a past moment. Rows that come from the
+   * history carry version_id; their chunks are read with getRecordChunks.
+   */
+  listFilesAt(at) {
+    return this.db.prepare(`
+      SELECT f.id, NULL AS version_id, f.filename, f.hash, f.original_size, f.stored_size,
+             f.chunks, f.compressed, f.created_at
+      FROM files f
+      WHERE COALESCE(f.since, f.created_at) <= @at AND f.chunks > 0
+        AND (SELECT COUNT(*) FROM chunks c WHERE c.file_id = f.id) = f.chunks
+      UNION ALL
+      SELECT v.id, v.id, v.filename, v.hash, v.original_size, v.stored_size,
+             v.chunks, v.compressed, v.created_at
+      FROM file_versions v
+      WHERE v.since <= @at AND v.removed_at > @at
+      ORDER BY filename
+    `).all({ at });
+  }
+
+  /** Chunks of a current file or of a history row. */
+  getRecordChunks(record) {
+    if (!record.version_id) return this.getChunks(record.id);
+    return this.db.prepare('SELECT * FROM version_chunks WHERE version_id = ? ORDER BY chunk_index')
+      .all(record.version_id);
+  }
+
+  /** Old versions, newest first, for one exact path or for everything. */
+  listVersions(filename = null) {
+    return this.db.prepare(`
+      SELECT *, id AS version_id FROM file_versions
+      WHERE @filename IS NULL OR filename = @filename
+      ORDER BY removed_at DESC, id DESC
+    `).all({ filename });
+  }
+
+  /** The last version of each path that was deleted and does not exist now. */
+  listDeleted() {
+    const current = this.db.prepare('SELECT 1 FROM files WHERE filename = ?');
+    const seen = new Set();
+    return this.listVersions().filter(version => {
+      if (seen.has(version.filename)) return false;
+      seen.add(version.filename);
+      return version.reason === 'deleted' && !current.get(version.filename);
+    });
+  }
+
+  getHistoryStats() {
+    const versions = this.db.prepare('SELECT COUNT(*) FROM file_versions').pluck().get();
+    const bytes = this.db.prepare(`
+      SELECT COALESCE(SUM(size), 0) FROM (
+        SELECT DISTINCT message_id, COALESCE(bot_id, 'primary') AS bot, size FROM version_chunks v
+        WHERE NOT EXISTS (
+          SELECT 1 FROM chunks c WHERE c.message_id = v.message_id
+            AND COALESCE(c.bot_id, 'primary') = COALESCE(v.bot_id, 'primary')
+        )
+      )
+    `).pluck().get();
+    return { versions, bytes, completeSince: this.getHistoryCompleteSince() };
+  }
+
+  /**
+   * Bring records from listFilesAt/listVersions back as current files. Nothing
+   * is uploaded: the restored file points at the chunks already on Telegram.
+   */
+  restoreRecords(records, { keepHistory = true } = {}) {
+    const result = { restored: [], unchanged: [] };
+    this.db.transaction(() => {
+      const restoredAt = this.now();
+      for (const record of records) {
+        const current = this.findByExactName(record.filename);
+        if (current && current.hash === record.hash) {
+          result.unchanged.push(record.filename);
+          continue;
+        }
+        const chunks = this.getRecordChunks(record);
+        const fileId = this.db.prepare(`
+          INSERT INTO files
+            (filename, hash, original_size, stored_size, chunks, compressed, created_at, since)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          record.filename, record.hash, record.original_size, record.stored_size,
+          record.chunks, record.compressed, record.created_at, restoredAt
+        ).lastInsertRowid;
+        for (const chunk of chunks) {
+          this.addChunk(fileId, chunk.chunk_index, chunk.message_id, chunk.size, chunk.file_telegram_id, chunk.bot_id);
+        }
+        if (current) this.supersedeFile(current.id, fileId, { keepHistory });
+        result.restored.push(record.filename);
+      }
+    })();
+    return result;
+  }
+
+  /**
+   * Forget old versions: all of them, those that ended before a moment, or
+   * those of one path (a file, or everything inside a folder). Returns the
+   * chunks that nothing uses any more.
+   */
+  clearVersions({ before = null, pathPrefix = null } = {}) {
+    let chunks = [];
+    let versions = 0;
+    this.db.transaction(() => {
+      const ids = this.listVersions()
+        .filter(version => before === null || version.removed_at <= before)
+        .filter(version => pathPrefix === null || version.filename === pathPrefix ||
+          version.filename.startsWith(`${pathPrefix}/`))
+        .map(version => version.id);
+      chunks = this._dropVersions(ids);
+      versions = ids.length;
+      if (pathPrefix === null) {
+        const cutoff = before || this.now();
+        if (cutoff > this.getHistoryCompleteSince()) this.setHistoryCompleteSince(cutoff);
+      }
+    })();
+    return { versions, chunks: this.unreferencedChunks(chunks) };
+  }
+
+  /** Erase a current file together with every old version that holds its path or its data. */
+  purgeFile(fileId) {
+    let chunks = [];
+    this.db.transaction(() => {
+      const file = this.db.prepare('SELECT * FROM files WHERE id = ?').get(fileId);
+      chunks = this.getChunks(fileId);
+      const ids = new Set(this.listVersions(file.filename).map(version => version.id));
+      const sharing = this.db.prepare(`
+        SELECT DISTINCT version_id FROM version_chunks
+        WHERE message_id = ? AND COALESCE(bot_id, 'primary') = ?
+      `).pluck();
+      // After a rename the same data also sits under its older name.
+      const data = [...chunks, ...[...ids].flatMap(id => this.getRecordChunks({ version_id: id }))];
+      for (const chunk of data) {
+        for (const id of sharing.all(String(chunk.message_id), chunk.bot_id || 'primary')) ids.add(id);
+      }
+      chunks.push(...this._dropVersions([...ids]));
+      this.deleteFileCascade(fileId);
+    })();
+    return this.unreferencedChunks(chunks);
+  }
+
+  _dropVersions(ids) {
+    const chunks = [];
+    for (const id of ids) {
+      chunks.push(...this.getRecordChunks({ version_id: id }));
+      this.db.prepare('DELETE FROM version_chunks WHERE version_id = ?').run(id);
+      this.db.prepare('DELETE FROM file_versions WHERE id = ?').run(id);
+    }
+    return chunks;
   }
 
   /**
@@ -528,7 +835,11 @@ export class FileIndex {
       createdAt: new Date().toISOString(),
       files,
       chunks,
-      tags
+      tags,
+      // Extra keys: TAS 3.2 and older ignore them and still restore the files.
+      versions: this.db.prepare('SELECT * FROM file_versions ORDER BY id').all(),
+      versionChunks: this.db.prepare('SELECT * FROM version_chunks ORDER BY version_id, chunk_index').all(),
+      historyCompleteSince: this.getHistoryCompleteSince()
     };
     if (includeShares) manifest.shares = this.db.prepare('SELECT * FROM shares ORDER BY id').all();
     return manifest;
@@ -542,8 +853,8 @@ export class FileIndex {
 
     const insertFile = this.db.prepare(`
       INSERT INTO files
-        (id, filename, hash, original_size, stored_size, chunks, compressed, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, filename, hash, original_size, stored_size, chunks, compressed, created_at, updated_at, since)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertChunk = this.db.prepare(`
       INSERT INTO chunks
@@ -574,7 +885,8 @@ export class FileIndex {
           file.chunks,
           file.compressed,
           file.created_at,
-          file.updated_at
+          file.updated_at,
+          file.since || null
         );
       }
       for (const chunk of manifest.chunks) {
@@ -603,7 +915,25 @@ export class FileIndex {
           share.created_at
         );
       }
+      if (Array.isArray(manifest.versions)) this._importHistory(manifest);
     })();
+  }
+
+  _importHistory(manifest) {
+    this.db.prepare('DELETE FROM version_chunks').run();
+    this.db.prepare('DELETE FROM file_versions').run();
+    const insertVersion = this.db.prepare(`
+      INSERT INTO file_versions
+        (id, filename, hash, original_size, stored_size, chunks, compressed, created_at, since, removed_at, reason)
+      VALUES (@id, @filename, @hash, @original_size, @stored_size, @chunks, @compressed, @created_at, @since, @removed_at, @reason)
+    `);
+    const insertVersionChunk = this.db.prepare(`
+      INSERT INTO version_chunks (version_id, chunk_index, message_id, file_telegram_id, bot_id, size)
+      VALUES (@version_id, @chunk_index, @message_id, @file_telegram_id, @bot_id, @size)
+    `);
+    for (const version of manifest.versions) insertVersion.run(version);
+    for (const chunk of manifest.versionChunks || []) insertVersionChunk.run(chunk);
+    if (manifest.historyCompleteSince) this.setHistoryCompleteSince(manifest.historyCompleteSince);
   }
 
   // ============== TAG METHODS ==============

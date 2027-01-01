@@ -14,6 +14,7 @@ import { FileIndex } from './db/index.js';
 import { normalizeLogicalPath } from './utils/logical-path.js';
 import { backupRemoteManifest } from './manifest.js';
 import { getChunkReadabilityError } from './utils/chunk-readability.js';
+import { keepsHistory } from './utils/history.js';
 
 // The hosted Bot API can upload 50 MB but getFile downloads only up to 20 MB.
 // A 19 MiB encrypted payload plus the 64-byte TAS header is round-trip safe.
@@ -243,10 +244,7 @@ export async function processFile(filePath, options) {
                     chunk.bot_id || null
                 );
             }
-            if (existingFile) {
-                db.repointFileRelations(existingFile.id, fileId);
-                db.deleteFileCascade(existingFile.id);
-            }
+            if (existingFile) db.supersedeFile(existingFile.id, fileId, { keepHistory: keepsHistory(config) });
             db.deletePendingUpload(pendingId);
         })();
     } catch (error) {
@@ -254,6 +252,8 @@ export async function processFile(filePath, options) {
         throw new Error(`Upload reached Telegram but local finalization failed: ${error.message} (run \`tas resume\`)`);
     }
 
+    // Empty while history is on, because the old version still uses its chunks.
+    const supersededChunks = db.unreferencedChunks(existingChunks);
     db.close();
 
     let manifestWarning = null;
@@ -261,7 +261,7 @@ export async function processFile(filePath, options) {
         onProgress?.('Publishing encrypted recovery manifest...');
         try {
             await backupRemoteManifest({ dataDir, password, config, telegramPool: client });
-            for (const chunk of existingChunks) {
+            for (const chunk of supersededChunks) {
                 try { await client.deleteMessage(chunk.message_id, chunk.bot_id || null); } catch { }
             }
         } catch (error) {
@@ -283,7 +283,7 @@ export async function processFile(filePath, options) {
         chunks: totalChunks,
         compressed,
         manifestWarning,
-        supersededChunks: existingChunks
+        supersededChunks
     };
 }
 
@@ -299,7 +299,7 @@ export async function retrieveFile(fileRecord, options) {
     const db = new FileIndex(path.join(dataDir, 'index.db'));
     db.init();
 
-    const chunks = db.getChunks(fileRecord.id);
+    const chunks = db.getRecordChunks(fileRecord);
     db.close();
 
     // Connect to Telegram

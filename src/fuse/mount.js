@@ -32,6 +32,7 @@ import {
     parentLogicalPath
 } from '../utils/logical-path.js';
 import { getChunkReadabilityError } from '../utils/chunk-readability.js';
+import { keepsHistory } from '../utils/history.js';
 
 // File cache for performance (avoid re-downloading)
 const fileCache = new Map();
@@ -133,6 +134,8 @@ export class TelegramFS {
         this.allowOther = options.allowOther === true;
         this.backupManifest = options.backupManifest || backupRemoteManifest;
         this.mountStartedAt = new Date();
+        // Index time of a past state to show. A past state is always read-only.
+        this.at = options.at || null;
 
         this.db = new FileIndex(path.join(this.dataDir, 'index.db'));
         this.db.init();
@@ -185,7 +188,8 @@ export class TelegramFS {
             this.childrenByDir.get(dir).add(child);
         };
 
-        for (const file of this.db.listReadableFiles()) {
+        const files = this.at ? this.db.listFilesAt(this.at) : this.db.listReadableFiles();
+        for (const file of files) {
             const logical = normalizeLogicalPath(file.filename);
             this.filePaths.add(logical);
             if (!this.fileByLogicalPath.has(logical)) this.fileByLogicalPath.set(logical, file);
@@ -248,7 +252,7 @@ export class TelegramFS {
                 atime: this.mountStartedAt,
                 ctime: this.mountStartedAt,
                 size: 4096,
-                mode: 0o40755, // directory
+                mode: this.at ? 0o40555 : 0o40755, // directory
                 uid: process.getuid?.() || 0,
                 gid: process.getgid?.() || 0,
                 nlink: 2,
@@ -288,7 +292,7 @@ export class TelegramFS {
             atime: new Date(file.created_at),
             ctime: new Date(file.created_at),
             size: file.original_size,
-            mode: 0o100644, // regular file
+            mode: this.at ? 0o100444 : 0o100644, // regular file
             uid: process.getuid?.() || 0,
             gid: process.getgid?.() || 0,
             ino: pathInode(logical),
@@ -422,6 +426,9 @@ export class TelegramFS {
         let logical;
         try { logical = this._logical(filepath); } catch { return cb(Fuse.ENOENT); }
         if (this._isDirectory(logical)) return cb(Fuse.EISDIR || Fuse.EINVAL);
+        if (this.at && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_TRUNC))) {
+            return cb(Fuse.EROFS);
+        }
 
         // Check if it's a new file being written
         if (this.writeBuffers.has(logical)) {
@@ -559,7 +566,7 @@ export class TelegramFS {
         try {
             const chunks = this.db.getChunks(file.id);
             const before = this.db.exportManifest({ includeShares: true });
-            this.db.delete(file.id);
+            this.db.retireFile(file.id, { reason: 'deleted', keepHistory: keepsHistory(this.config) });
             this._refreshPathIndex();
 
             try {
@@ -575,8 +582,9 @@ export class TelegramFS {
                 throw error;
             }
 
-            // Delete remote messages only after the new recovery point is durable.
-            for (const chunk of chunks) {
+            // Delete remote messages only after the new recovery point is durable,
+            // and never the ones an old version still needs.
+            for (const chunk of this.db.unreferencedChunks(chunks)) {
                 await this.client.deleteMessage(chunk.message_id, chunk.bot_id || null);
             }
 
@@ -617,22 +625,24 @@ export class TelegramFS {
             return cb(Fuse.ENOENT);
         }
 
-        // Avoid duplicate filenames: remove the destination first
-        try {
-            const destFile = this._file(newName);
-            if (destFile && destFile.id !== file.id) {
-                const destChunks = this.db.getChunks(destFile.id);
-                for (const chunk of destChunks) {
-                    try { await this.client.deleteMessage(chunk.message_id, chunk.bot_id || null); } catch (e) { }
-                }
-                this.db.deleteFileCascade(destFile.id);
-                this.invalidateCache(newName);
-            }
-        } catch (e) { /* best effort */ }
+        const keepHistory = keepsHistory(this.config);
+        const before = this.db.exportManifest({ includeShares: true });
+        let destChunks = [];
 
-        // Update filename in database
-        this.db.db.prepare('UPDATE files SET filename = ? WHERE id = ?')
-            .run(newName, file.id);
+        try {
+            this.db.db.transaction(() => {
+                // Avoid duplicate filenames: retire the destination first
+                const destFile = this._file(newName);
+                if (destFile && destFile.id !== file.id) {
+                    destChunks = this.db.getChunks(destFile.id);
+                    this.db.retireFile(destFile.id, { reason: 'replaced', keepHistory });
+                }
+                this.db.renameFile(file.id, newName, { keepHistory });
+            })();
+        } catch (error) {
+            console.error('Rename error:', error.message);
+            return cb(Fuse.EIO);
+        }
         this._refreshPathIndex();
 
         try {
@@ -644,9 +654,14 @@ export class TelegramFS {
             });
         } catch (error) {
             console.error('Remote manifest update failed after rename:', error.message);
-            this.db.db.prepare('UPDATE files SET filename = ? WHERE id = ?').run(oldName, file.id);
+            this.db.importManifest(before);
             this._refreshPathIndex();
             return cb(Fuse.EIO);
+        }
+
+        this.invalidateCache(newName);
+        for (const chunk of this.db.unreferencedChunks(destChunks)) {
+            try { await this.client.deleteMessage(chunk.message_id, chunk.bot_id || null); } catch { }
         }
 
         // Update cache key
@@ -726,7 +741,7 @@ export class TelegramFS {
             }
         }
 
-        const chunks = this.db.getChunks(file.id);
+        const chunks = this.db.getRecordChunks(file);
         const readError = getChunkReadabilityError(
             file.filename,
             chunks,
@@ -842,6 +857,16 @@ export class TelegramFS {
         };
     }
 
+    /** The past cannot be changed: answer every modifying call with EROFS. */
+    _makeReadOnly(ops) {
+        const refuse = (...args) => args[args.length - 1](Fuse.EROFS);
+        for (const name of [
+            'write', 'create', 'utimens', 'chmod', 'chown', 'setxattr', 'removexattr',
+            'unlink', 'rename', 'mkdir', 'rmdir', 'truncate', 'ftruncate'
+        ]) ops[name] = refuse;
+        return ops;
+    }
+
     /**
      * Mount the filesystem
      */
@@ -890,6 +915,8 @@ export class TelegramFS {
             truncate: this.truncate.bind(this),
             ftruncate: this.ftruncate.bind(this)
         };
+
+        if (this.at) this._makeReadOnly(ops);
 
         this.fuse = new Fuse(this.mountPoint, ops, this._mountOptions());
 
