@@ -33,6 +33,7 @@ import {
 } from '../utils/logical-path.js';
 import { getChunkReadabilityError } from '../utils/chunk-readability.js';
 import { keepsHistory } from '../utils/history.js';
+import { note } from '../utils/ui.js';
 
 // File cache for performance (avoid re-downloading)
 const fileCache = new Map();
@@ -507,7 +508,7 @@ export class TelegramFS {
     create(filepath, mode, cb) {
         let logical;
         try { logical = this._logical(filepath); } catch { return cb(Fuse.EINVAL); }
-        console.log(`[FUSE] Creating file: ${logical}`);
+        note(`new file  ${logical}`);
         this._ensureWriteFile(logical, { empty: true })
             .then(() => cb(0, 42))
             .catch(() => cb(Fuse.EIO));
