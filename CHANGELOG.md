@@ -2,6 +2,23 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [Unreleased]
+
+### Fixed — Telegram connection failures (#8)
+- **Slow routes to Telegram connect** — Node before v25.2 gives each address of a host only 250 ms to answer, which makes every request fail with `fetch failed` on a slower route even though `curl` works. TAS now allows 5 seconds.
+- **Network failures are retried** — connecting, uploading, and downloading now retry dropped connections, timeouts, DNS failures, and Telegram 5xx answers. These errors were not recognized before, so one dropped connection failed the command.
+- **The real reason is shown** — `Invalid bot token` was printed for every failure. TAS now says whether Telegram rejected the token or could not be reached, with the underlying error code.
+- **Reconnect after a failure** — a running sync or mount no longer remembers a failed bot connection until it is restarted.
+
+### Added
+- **`tas bot set-token [id]`** — saves a renewed @BotFather token without running `tas init` again. It refuses a token of a different bot, because only the original bot can read its stored files.
+- **Safer `tas init`** — running it again asks first and keeps a copy of the previous config. It replaces the whole bot pool.
+- **Doctor checks each bot** — every bot is tested and reported on its own, and chunks owned by a bot that is no longer configured are reported with the command that adds it back.
+- **Tracked and stored counts (#7)** — `tas sync status` shows both and lists tracked files that have no stored copy, for example after `tas delete` or after a file was removed through the mount. `tas sync start --reupload-missing` uploads them again.
+
+### Tests
+- **141 passing tests**, including a local Bot API server that drops connections.
+
 ## [3.1.1] - 2026-10-08
 
 ### Fixed — sync startup regression (#6)

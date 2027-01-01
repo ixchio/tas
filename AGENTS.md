@@ -7,6 +7,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - `src/cli.js` — Commander-based CLI entry point (all commands)
 - `src/index.js` — Core upload/download pipeline (streaming)
 - `src/telegram/client.js` — Telegram Bot API wrapper with retry + rate limiting
+- `src/telegram/network.js` — Classifies network failures vs rejected tokens; raises Node's 250 ms connect limit
 - `src/telegram/pool.js` — Stable multi-bot routing and per-bot ownership
 - `src/manifest.js` — Encrypted remote index backup/rebuild
 - `src/crypto/encryption.js` — AES-256-GCM encryption with PBKDF2-SHA512 key derivation
@@ -29,7 +30,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 
 ## Testing
 - `npm test` runs all tests via `node --test tests/*.test.js`
-- 130 tests cover encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
+- 141 tests cover connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
 - Telegram network tests use local fakes; the suite never requires a live bot token
 
 ## Common Pitfalls

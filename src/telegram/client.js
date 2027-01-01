@@ -8,44 +8,50 @@ import TelegramBot from 'node-telegram-bot-api';
 import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
+import {
+    allowSlowConnections,
+    describeConnectionError,
+    httpStatus,
+    isRetryable,
+    networkErrorCode,
+    retryAfterSeconds
+} from './network.js';
 
 const MAX_RETRIES = 5;
+const CONNECT_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
 const MAX_DELAY_MS = 60000;
 
+allowSlowConnections();
+
 /**
- * Retry an async function with exponential backoff + jitter.
- * Handles Telegram 429 (rate limit) errors by respecting retry_after.
+ * Retry an async function with exponential backoff + jitter when the network
+ * or Telegram's servers fail. Respects retry_after on 429 (rate limit) errors.
  */
-async function withRetry(fn, label = 'operation', retries = MAX_RETRIES) {
+async function withRetry(fn, label = 'operation', { retries = MAX_RETRIES, baseDelayMs = BASE_DELAY_MS } = {}) {
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
             return await fn();
         } catch (err) {
-            const isRateLimit = err?.response?.statusCode === 429 || err?.message?.includes('429');
-            const isTransient = err?.code === 'ETIMEOUT' || err?.code === 'ECONNRESET' ||
-                err?.code === 'ENOTFOUND' || err?.message?.includes('ETIMEDOUT');
+            if (attempt >= retries || !isRetryable(err)) throw err;
 
-            if (attempt >= retries) throw err;
-            if (!isRateLimit && !isTransient) throw err;
+            const retryAfter = retryAfterSeconds(err);
+            const delay = retryAfter !== null
+                ? retryAfter * 1000 + 500
+                : Math.min(baseDelayMs * Math.pow(2, attempt) + Math.random() * baseDelayMs, MAX_DELAY_MS);
 
-            let delay;
-            if (isRateLimit && err?.response?.body?.parameters?.retry_after) {
-                delay = err.response.body.parameters.retry_after * 1000 + 500;
-            } else {
-                delay = Math.min(BASE_DELAY_MS * Math.pow(2, attempt) + Math.random() * 1000, MAX_DELAY_MS);
-            }
-
+            const reason = networkErrorCode(err) || `HTTP ${httpStatus(err)}`;
             const sec = (delay / 1000).toFixed(1);
-            console.log(`⏳ ${label} failed (attempt ${attempt + 1}/${retries + 1}), retrying in ${sec}s...`);
+            console.log(`⏳ ${label} failed: ${reason} (attempt ${attempt + 1}/${retries + 1}), retrying in ${sec}s...`);
             await new Promise(r => setTimeout(r, delay));
         }
     }
 }
 
 export class TelegramClient {
-    constructor(dataDir) {
+    constructor(dataDir, { retryDelayMs = BASE_DELAY_MS } = {}) {
         this.dataDir = dataDir;
+        this.retryDelayMs = retryDelayMs;
         this.bot = null;
         this.chatId = null;
         this.customApiUrl = null;
@@ -67,11 +73,14 @@ export class TelegramClient {
 
         // Verify the token works
         try {
-            const me = await this.bot.getMe();
+            const me = await withRetry(() => this.bot.getMe(), 'Connecting to Telegram', {
+                retries: CONNECT_RETRIES,
+                baseDelayMs: this.retryDelayMs
+            });
             console.log(`✓ Connected as @${me.username}`);
             return me;
         } catch (err) {
-            throw new Error(`Invalid bot token: ${err.message}`);
+            throw new Error(describeConnectionError(err, this.customApiUrl), { cause: err });
         }
     }
 
@@ -167,7 +176,7 @@ export class TelegramClient {
                 fileId: message.document.file_id,
                 timestamp: message.date
             };
-        }, `Upload ${filename}`);
+        }, `Upload ${filename}`, { baseDelayMs: this.retryDelayMs });
 
         // Serialize sends per bot/chat. Without a queue, concurrent sync
         // workers all pass the timestamp check together and burst the API.
@@ -190,17 +199,19 @@ export class TelegramClient {
             }
 
             return Buffer.concat(chunks);
-        }, `Download ${fileId.substring(0, 12)}...`);
+        }, `Download ${fileId.substring(0, 12)}...`, { baseDelayMs: this.retryDelayMs });
     }
 
     /**
      * Efficiently download a file from Telegram straight to disk
      */
     async downloadFileToPath(fileId, destPath) {
-        const fileStream = await this.bot.getFileStream(fileId);
-        const writeStream = fs.createWriteStream(destPath);
-        await pipeline(fileStream, writeStream);
-        return destPath;
+        return withRetry(async () => {
+            const fileStream = await this.bot.getFileStream(fileId);
+            const writeStream = fs.createWriteStream(destPath);
+            await pipeline(fileStream, writeStream);
+            return destPath;
+        }, `Download ${fileId.substring(0, 12)}...`, { baseDelayMs: this.retryDelayMs });
     }
 
     /**

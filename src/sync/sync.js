@@ -54,6 +54,7 @@ export class SyncEngine extends EventEmitter {
         this.config = options.config;
         this.limitRate = options.limitRate || null;
         this.autoResume = options.autoResume !== false;
+        this.reuploadMissing = options.reuploadMissing === true;
         this.watchers = new Map(); // path -> FSWatcher
         this.pendingChanges = new Map(); // path -> timeout
         this.db = null;
@@ -180,6 +181,13 @@ export class SyncEngine extends EventEmitter {
             files: files.length,
             directories: scanState.directories
         });
+        if (this.reuploadMissing) {
+            // Forgetting the tracked state makes the scan below treat the file
+            // as new, so it is uploaded if it is still in the folder.
+            const missing = this.db.getUnstoredSyncPaths(folder.id);
+            for (const relativePath of missing) this.db.removeSyncState(folder.id, relativePath);
+            if (missing.length > 0) this.emit('reupload-missing', { folder: folderPath, count: missing.length });
+        }
         const existingStates = this.db.getFolderSyncStates(folder.id);
         const stateMap = new Map(existingStates.map(s => [s.relative_path, s]));
 

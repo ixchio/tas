@@ -5,6 +5,7 @@
 
 import Database from 'better-sqlite3';
 import path from 'path';
+import { normalizeLogicalPath } from '../utils/logical-path.js';
 
 export class FileIndex {
   constructor(dbPath) {
@@ -310,6 +311,14 @@ export class FileIndex {
       `).get(botId).count;
     }
     return this.db.prepare('SELECT COUNT(*) AS count FROM chunks WHERE bot_id = ?').get(botId).count;
+  }
+
+  /** Chunks per owning bot. Legacy chunks without an owner belong to `primary`. */
+  getChunkOwners() {
+    return this.db.prepare(`
+      SELECT COALESCE(bot_id, 'primary') AS bot_id, COUNT(*) AS count
+      FROM chunks GROUP BY COALESCE(bot_id, 'primary') ORDER BY 1
+    `).all();
   }
 
   countPendingChunksByBot(botId) {
@@ -728,6 +737,17 @@ export class FileIndex {
       SELECT * FROM sync_state WHERE folder_id = ?
     `);
     return stmt.all(folderId);
+  }
+
+  /**
+   * Tracked paths of a sync folder that no longer have a stored file, for
+   * example after `tas delete` or after a file was removed through the mount.
+   */
+  getUnstoredSyncPaths(folderId) {
+    const stored = new Set(this.db.prepare('SELECT filename FROM files').pluck().all());
+    return this.getFolderSyncStates(folderId)
+      .map(state => state.relative_path)
+      .filter(relativePath => !stored.has(normalizeLogicalPath(relativePath)));
   }
 
   /**
