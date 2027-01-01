@@ -7,6 +7,7 @@ import path from 'path';
 import { FileIndex } from '../db/index.js';
 import { TelegramPool } from '../telegram/pool.js';
 import { backupRemoteManifest } from '../manifest.js';
+import { keepsHistory } from '../utils/history.js';
 import { createChunkCaption } from '../index.js';
 
 function stagingRoot(dataDir) {
@@ -157,14 +158,11 @@ export async function resumePendingUploads(options) {
                             chunk.bot_id || null
                         );
                     }
-                    if (existing) {
-                        db.repointFileRelations(existing.id, fileId);
-                        db.deleteFileCascade(existing.id);
-                    }
+                    if (existing) db.supersedeFile(existing.id, fileId, { keepHistory: keepsHistory(config) });
                     db.deletePendingUpload(upload.id);
                 })();
 
-                supersededChunks.push(...oldChunks);
+                supersededChunks.push(...db.unreferencedChunks(oldChunks));
                 removeStagedFiles(upload, chunks);
                 completed++;
                 onUploadComplete?.(upload);

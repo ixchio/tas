@@ -19,15 +19,44 @@ import { MAX_CHUNK_SIZE } from './utils/chunker.js';
 
 const queues = new Map();
 
-async function writeRemoteManifest({ dataDir, password, config, telegramPool }) {
+/**
+ * Encode the index for upload. The current files always come first: when the
+ * history makes the manifest too big for one message, the oldest versions are
+ * left out of the recovery point (they stay in the local index).
+ */
+function encodeManifest(snapshot, password, maxBytes) {
+    const encode = manifest => new Encryptor(password).encrypt(
+        zlib.gzipSync(Buffer.from(JSON.stringify(manifest)), { level: 9 })
+    );
+    let encrypted = encode(snapshot);
+    while (encrypted.length > maxBytes && snapshot.versions.length > 0) {
+        const newestFirst = [...snapshot.versions].sort((a, b) =>
+            a.removed_at < b.removed_at ? 1 : a.removed_at > b.removed_at ? -1 : b.id - a.id
+        );
+        const versions = newestFirst.slice(0, Math.floor(newestFirst.length / 2));
+        const dropped = newestFirst[versions.length];
+        const kept = new Set(versions.map(version => version.id));
+        snapshot = {
+            ...snapshot,
+            versions,
+            versionChunks: snapshot.versionChunks.filter(chunk => kept.has(chunk.version_id)),
+            historyCompleteSince: dropped.removed_at > snapshot.historyCompleteSince
+                ? dropped.removed_at
+                : snapshot.historyCompleteSince
+        };
+        encrypted = encode(snapshot);
+    }
+    return { snapshot, encrypted };
+}
+
+async function writeRemoteManifest({ dataDir, password, config, telegramPool, maxBytes = MAX_CHUNK_SIZE }) {
     const db = new FileIndex(path.join(dataDir, 'index.db'));
     db.init();
-    const snapshot = db.exportManifest();
+    const full = db.exportManifest();
     db.close();
 
-    const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(snapshot)), { level: 9 });
-    const encrypted = new Encryptor(password).encrypt(compressed);
-    if (encrypted.length > MAX_CHUNK_SIZE) {
+    const { snapshot, encrypted } = encodeManifest(full, password, maxBytes);
+    if (encrypted.length > maxBytes) {
         throw new Error(
             `Encrypted index manifest is ${encrypted.length} bytes, above the single-message recovery limit. ` +
             'Refusing to publish an incomplete recovery point.'
@@ -58,7 +87,9 @@ async function writeRemoteManifest({ dataDir, password, config, telegramPool }) 
         fileId: result.fileId,
         createdAt: snapshot.createdAt,
         files: snapshot.files.length,
-        chunks: snapshot.chunks.length
+        chunks: snapshot.chunks.length,
+        versions: snapshot.versions.length,
+        versionsLeftOut: full.versions.length - snapshot.versions.length
     };
     saveConfig(dataDir, rawConfig);
 

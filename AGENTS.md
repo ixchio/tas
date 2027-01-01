@@ -14,6 +14,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - `src/db/index.js` — SQLite (better-sqlite3) index for files, chunks, tags, sync, shares
 - `src/utils/` — Compression (gzip), 19MiB chunking, logical paths, progress bars, throttling, branding
 - `src/utils/download-stream.js` — Shared Telegram→Decrypt→Decompress pipeline (used by index.js, server.js, mount.js)
+- `src/utils/history.js` — History switch (`config.history`) and parsing of `--at` times
 - `src/share/server.js` — HTTP server for temporary file sharing (binds 127.0.0.1 by default)
 - `src/sync/sync.js` — Folder sync engine with fs.watch
 - `src/fuse/mount.js` — FUSE filesystem mount (fuse-native)
@@ -30,7 +31,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 
 ## Testing
 - `npm test` runs all tests via `node --test tests/*.test.js`
-- 141 tests cover connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
+- 158 tests cover file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
 - Telegram network tests use local fakes; the suite never requires a live bot token
 
 ## Common Pitfalls
@@ -40,6 +41,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - Content-Disposition headers need RFC 6266 encoding for Unicode filenames
 - FUSE `fileCache` is module-level with LRU eviction at 100 entries
 - macOS mount uses current macFUSE only after `src/fuse/macfuse.cjs` rebuilds the addon against the system library; `tas doctor` must pass a real smoke mount before use
+- Replacing, renaming or deleting a file must go through `supersedeFile`, `renameFile` or `retireFile`, and Telegram messages may only be deleted after `unreferencedChunks` — old versions and current files can share chunks
 - Disabled bots must remain configured while chunks or the remote manifest depend on them
 - Version in `src/utils/branding.js` must match `package.json` version
 - `Chunker` class in `chunker.js` is dead code — superseded by streaming chunker in `index.js`

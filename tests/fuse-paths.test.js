@@ -121,6 +121,43 @@ describe('FUSE nested logical paths', () => {
         assert.ok(filesystem.db.findByExactName('other/file.txt'));
     });
 
+    it('keeps removed and overwritten files in the past, but not with history off', async () => {
+        filesystem.client = { deleted: [], async deleteMessage(id) { this.deleted.push(id); return true; } };
+        filesystem.db.db.prepare("UPDATE files SET created_at = '2026-01-01 00:00:00'").run();
+        filesystem._refreshPathIndex();
+        await callbackResult(cb => filesystem.unlink('/a.txt', cb));
+        await callbackResult(cb => filesystem.rename('/other/file.txt', '/subdir/file.txt', cb));
+        assert.deepEqual(filesystem.client.deleted, []);
+        assert.deepEqual(filesystem.db.listFilesAt('2026-01-02 00:00:00').map(file => file.filename),
+            ['a.txt', 'other/file.txt', 'subdir/file.txt', 'subdir/nested/deep.txt']);
+
+        filesystem.config.history = false;
+        await callbackResult(cb => filesystem.unlink('/subdir/nested/deep.txt', cb));
+        assert.equal(filesystem.client.deleted.length, 1);
+    });
+
+    it('puts everything back when the recovery manifest fails during a rename', async () => {
+        filesystem.db.db.prepare("UPDATE files SET created_at = '2026-01-01 00:00:00'").run();
+        filesystem.backupManifest = async () => { throw new Error('offline'); };
+        await assert.rejects(callbackResult(cb => filesystem.rename('/a.txt', '/other/file.txt', cb)));
+        assert.equal(filesystem.db.findByExactName('a.txt').hash, 'a'.repeat(64));
+        assert.equal(filesystem.db.findByExactName('other/file.txt').hash, 'd'.repeat(64));
+        assert.equal(filesystem.db.listVersions().length, 0);
+    });
+
+    it('shows a past state read-only', async () => {
+        filesystem.db.db.prepare("UPDATE files SET created_at = '2026-01-01 00:00:00'").run();
+        filesystem.db.retireFile(filesystem.db.findByExactName('a.txt').id, { reason: 'deleted' });
+        filesystem.at = '2026-01-02 00:00:00';
+        filesystem._refreshPathIndex();
+        assert.deepEqual(await callbackResult(cb => filesystem.readdir('/', cb)), ['a.txt', 'other', 'subdir']);
+        assert.equal((await callbackResult(cb => filesystem.getattr('/a.txt', cb))).mode, 0o100444);
+        await callbackResult(cb => filesystem.open('/a.txt', fs.constants.O_RDONLY, cb));
+        await assert.rejects(callbackResult(cb => filesystem.open('/a.txt', fs.constants.O_RDWR, cb)), /status -30/);
+        const ops = filesystem._makeReadOnly({});
+        await assert.rejects(callbackResult(cb => ops.unlink('/a.txt', cb)), /status -30/);
+    });
+
     it('uses portable normalized logical paths for sync-style input', () => {
         assert.equal(normalizeLogicalPath('folder\\child\\file.txt'), 'folder/child/file.txt');
         assert.deepEqual(listLogicalChildren(['folder/a', 'folder/nested/b'], 'folder'), ['a', 'nested']);

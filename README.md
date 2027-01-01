@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-141%20passing-success" alt="141 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-158%20passing-success" alt="158 Tests Passing">
 </p>
 
 <p align="center">
@@ -123,6 +123,24 @@ tas mount /mnt/tg-drive --allow-other
 ```
 
 `--allow-other` exposes the mount to other local users subject to Unix permissions. Do not enable it on an untrusted multi-user host.
+
+---
+
+### 🕰️ Time Travel
+
+TAS keeps the old version when a file changes or is deleted, so you can open your files as they were on any day since.
+
+```bash
+tas mount ~/tuesday --at "last tuesday"     # Everything as it was, as a read-only folder
+tas restore photos                          # Bring a deleted folder back
+tas restore notes.md --at "3 days ago"      # Go back to an older version
+tas restore / --at 2026-12-24 -o ./backup   # Download the old files instead
+tas history notes.md                        # See every old version of a file
+```
+
+Restoring does not upload anything: the old encrypted chunks are still on Telegram, and TAS points at them again. A day without a clock time means the end of that day. History starts when you first run a version with this feature, and TAS warns you when you ask for a time before that.
+
+Prefer not to keep old versions? `tas history off` stops it, and `tas history clear` forgets the ones already kept. This is not protection against a Telegram ban: the old versions live in the same chats as the current files.
 
 ---
 
@@ -361,7 +379,12 @@ tas init [--token T --chat ID --password PW]  # 🚀 Wizard, or fully non-intera
 tas push <files...>               # ⬆️  Encrypt + compress + upload (batch supported)
 tas pull <file|hash>              # ⬇️  Download + decrypt + verify
 tas list [-l] [--json]            # 📋 List all stored files
-tas delete <file|hash>            # 🗑️  Remove from index (--hard removes from Telegram)
+tas delete <file|hash>            # 🗑️  Remove, restorable while history is on (--hard erases it)
+tas restore <path> [--at <when>]  # 🕰️  Bring back a file or folder (-o downloads it instead)
+tas history [path] [--json]       # 🕰️  Show old versions and recent changes
+tas history on|off                # 🕰️  Keep old versions (default) or stop
+tas history clear [path] [--older-than "90 days"]  # 🕰️  Forget old versions
+tas list|pull ... --at <when>     # 🕰️  List or download as it was then
 tas status [--json]               # 📊 Storage stats & database health
 tas search <query> [-t tag]       # 🔍 Find by filename or tag
 tas resume                        # 🔄 Inspect and resume interrupted uploads
@@ -386,6 +409,7 @@ tas bot endpoint <url>            # 🤖 Set a local Bot API endpoint for legacy
 ```bash
 # FUSE Mount (Linux/libfuse or macOS/current macFUSE)
 tas mount <path>                  # Mount Telegram storage as a local folder
+tas mount <path> --at "yesterday" # Read-only view of a past moment
 tas mount <path> --allow-other    # Opt in to Samba/service access
 tas unmount <path>                # Clean unmount
 
@@ -502,7 +526,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 | 📌 **Multi-bot is experimental** | It distributes chunks and preserves ownership mapping; it is not redundancy or ban protection. |
 | 📌 **macOS needs a native build** | Install current macFUSE and Xcode Command Line Tools before installing TAS. `tas doctor` must pass its real FUSE smoke test before you mount data. |
 | 📌 **Recovery needs config** | `index.db` can be rebuilt from the encrypted manifest only if `config.json`, password, manifest message, and owning bot survive. |
-| 📌 **No versioning (yet)** | Overwriting a file replaces the previous version. |
+| 📌 **Old versions are kept** | Changed and deleted files stay on Telegram, encrypted, until you run `tas history clear`. Bots cannot delete messages older than 48 hours, so some may have to be deleted by hand in the bot's chat. |
 | 📌 **Internet required** | Telegram-backed — offline access requires files pulled locally first. |
 
 ---
@@ -513,7 +537,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 141 tests (crypto, paths, recovery, downloads, FUSE, sync, shares)
+npm test               # Run all 158 tests (crypto, history, paths, recovery, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 
