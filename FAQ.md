@@ -30,7 +30,7 @@ Run `tas index rebuild`. It downloads and authenticates the latest encrypted rem
 
 ## Do I need to run `tas resume` after every failed sync upload?
 
-No in TAS 3.1. `tas sync start` resumes valid staged uploads before its initial scan and repairs the matching local sync state after completion. Damaged staging is reported without sending more chunks. Use `tas resume` for an interactive view, `tas resume --yes` for scripts, or `tas resume --clear` when you intentionally want to discard pending work.
+No, since TAS 3.1. `tas sync start` resumes valid staged uploads before its initial scan and repairs the matching local sync state after completion. Damaged staging is reported without sending more chunks. Use `tas resume` for an interactive view, `tas resume --yes` for scripts, or `tas resume --clear` when you intentionally want to discard pending work.
 
 ## Why are temporary chunks still on disk?
 
