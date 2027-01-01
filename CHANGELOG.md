@@ -2,7 +2,7 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
-## [Unreleased]
+## [3.3.0] - 2027-01-01
 
 ### Added — Time travel
 - **`tas mount <path> --at "last tuesday"`** — opens everything as it was at a past moment, as a read-only folder. `tas list` and `tas pull` take `--at` too.
