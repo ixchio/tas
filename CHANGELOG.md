@@ -2,7 +2,7 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
-## [Unreleased]
+## [3.2.0] - 2027-01-01
 
 ### Fixed — Telegram connection failures (#8)
 - **Slow routes to Telegram connect** — Node before v25.2 gives each address of a host only 250 ms to answer, which makes every request fail with `fetch failed` on a slower route even though `curl` works. TAS now allows 5 seconds.
