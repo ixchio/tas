@@ -10,6 +10,8 @@ import { TelegramClient } from './telegram/client.js';
 import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
 import { StorageClient, isTelegramBot, describeStorage, STORAGE_TYPES } from './storage/client.js';
+import { DRIVE_PROVIDERS } from './storage/drives.js';
+import { deviceLogin, pkceStart, pkceFinish } from './storage/oauth.js';
 import { Encryptor } from './crypto/encryption.js';
 import { Compressor } from './utils/compression.js';
 import { FileIndex } from './db/index.js';
@@ -430,7 +432,7 @@ botCmd
 
 botCmd
     .command('add-storage <type>')
-    .description(`Add storage beyond Telegram to the pool (${STORAGE_TYPES.join(' or ')}); chunks are routed to it like to a bot`)
+    .description(`Add storage beyond Telegram to the pool (${STORAGE_TYPES.join(', ')}); chunks are routed to it like to a bot`)
     .option('--name <id>', 'Stable storage ID (letters, numbers, _ and -)')
     .option('--endpoint <url>', 's3: the service address, e.g. https://storage.googleapis.com')
     .option('--bucket <name>', 's3: bucket name')
@@ -439,7 +441,12 @@ botCmd
     .option('--access-key <id>', 's3: access key id (or TAS_S3_ACCESS_KEY)')
     .option('--secret-key <secret>', 's3: secret key (or TAS_S3_SECRET_KEY, or asked)')
     .option('--virtual-host', 's3: put the bucket in the host name instead of the path')
-    .option('--path <directory>', 'folder: where to keep chunks, e.g. a synced Google Drive folder')
+    .option('--path <directory>', 'folder: where to keep chunks, e.g. a USB disk or NAS')
+    .option('--client-id <id>', 'gdrive, onedrive, dropbox: your own app id from the provider (or TAS_CLIENT_ID)')
+    .option('--client-secret <secret>', 'gdrive: your app secret (or TAS_CLIENT_SECRET)')
+    .option('--refresh-token <token>', 'gdrive, onedrive, dropbox: skip the sign-in and use a token you already have')
+    .option('--api-base <url>', 'drives: use another API address (for tests)')
+    .option('--token-url <url>', 'drives: use another token address (for tests)')
     .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
     .action(async (type, options) => {
         if (!STORAGE_TYPES.includes(type)) throw new Error(`Storage type must be ${STORAGE_TYPES.join(' or ')}`);
@@ -462,6 +469,30 @@ botCmd
                 ...(options.virtualHost ? { virtualHost: true } : {})
             };
             credentials = JSON.stringify({ accessKeyId, secretAccessKey });
+        } else if (DRIVE_PROVIDERS[type]) {
+            const provider = DRIVE_PROVIDERS[type];
+            const clientId = options.clientId || process.env.TAS_CLIENT_ID;
+            const clientSecret = options.clientSecret || process.env.TAS_CLIENT_SECRET;
+            if (!clientId) throw new Error(`${provider.label} needs --client-id: the id of an app you register with ${provider.label} (see the README, "Storage Beyond Telegram")`);
+            if (provider.needsSecret && !clientSecret) throw new Error(`${provider.label} needs --client-secret as well`);
+            storage = {
+                ...(options.apiBase ? { apiBase: options.apiBase.replace(/\/+$/, ''), ...(type === 'dropbox' ? { contentBase: options.apiBase.replace(/\/+$/, '') } : {}) } : {}),
+                ...(options.tokenUrl ? { tokenUrl: options.tokenUrl } : {})
+            };
+            let refreshToken = options.refreshToken;
+            if (!refreshToken && provider.flow === 'device') {
+                refreshToken = await deviceLogin({
+                    deviceUrl: provider.deviceUrl, tokenUrl: options.tokenUrl || provider.tokenUrl,
+                    clientId, clientSecret, scope: provider.scope,
+                    onCode: ({ url, code }) => ui.note(`Open ${url} and type the code ${code}, then approve. tas waits here.`)
+                });
+            } else if (!refreshToken) {
+                const { url, verifier } = pkceStart({ authorizeUrl: provider.authorizeUrl, clientId });
+                ui.note(`Open this link, approve, and copy the code it shows:\n${url}`);
+                const code = (await askSecret('Code from Dropbox', value => value ? true : 'Required')).trim();
+                refreshToken = await pkceFinish({ tokenUrl: options.tokenUrl || provider.tokenUrl, clientId, code, verifier });
+            }
+            credentials = JSON.stringify({ clientId, ...(clientSecret ? { clientSecret } : {}), refreshToken });
         } else {
             if (!options.path) throw new Error('folder storage needs --path');
             storage = { directory: path.resolve(options.path) };
@@ -469,7 +500,7 @@ botCmd
         }
 
         const config = migrateConfigToV3(rawConfig, password);
-        const base = normalizeBotId(options.name || (type === 's3' ? options.bucket : path.basename(storage.directory)));
+        const base = normalizeBotId(options.name || (type === 's3' ? options.bucket : DRIVE_PROVIDERS[type] ? type : path.basename(storage.directory)));
         let id = base;
         let suffix = 2;
         while (config.bots.some(bot => bot.id === id)) id = `${base.slice(0, 28)}-${suffix++}`;
@@ -512,6 +543,33 @@ botCmd
             'New chunks are routed to it like to a bot. The recovery point stays in Telegram, ' +
             'so `tas recover` needs this storage added again (`tas bot add-storage`) to read what it holds.'
         );
+    });
+
+botCmd
+    .command('space')
+    .description('Show how much room each storage has, and the total when the services say')
+    .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
+    .action(async options => {
+        const rawConfig = requireConfig(DATA_DIR);
+        const password = await getAndVerifyPassword(options.password, DATA_DIR);
+        const bots = resolveConfig(rawConfig, password).bots.filter(bot => bot.enabled !== false);
+        const gb = bytes => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+        let total = 0;
+        let used = 0;
+        let unknown = 0;
+        for (const bot of bots) {
+            if (isTelegramBot(bot)) { ui.say(`${bot.id}: Telegram, no limit published`); unknown++; continue; }
+            try {
+                const quota = await new StorageClient(bot).quota();
+                if (quota?.total) { total += quota.total; used += quota.used || 0; ui.say(`${bot.id}: ${describeStorage(bot)}, ${gb(quota.used || 0)} used of ${gb(quota.total)}`); }
+                else if (quota) { ui.say(`${bot.id}: ${describeStorage(bot)}, ${gb(quota.used || 0)} used, no limit stated`); unknown++; }
+                else { ui.say(`${bot.id}: ${describeStorage(bot)}, the service does not say`); unknown++; }
+            } catch (err) {
+                ui.warn(`${bot.id}: could not read its space (${err.message})`);
+            }
+        }
+        ui.print();
+        ui.done(`${gb(total)} of stated space in the pool, ${gb(used)} used${unknown ? `, plus ${unknown} with no stated limit` : ''}`);
     });
 
 async function setBotEnabled(id, enabled, options) {
