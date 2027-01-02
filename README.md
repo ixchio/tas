@@ -480,7 +480,7 @@ tas recover --token <token>       # 🧯 Rebuild your vault on a new computer fr
 tas index repair                  # 🧯 Inspect incomplete legacy index records
 tas bot add|list|enable|disable|remove  # 🤖 Manage experimental bot pool
 tas bot set-token [id]           # 🤖 Replace a bot's token (default: primary)
-tas bot add-storage s3|folder    # ☁️ Add a bucket or folder to the pool (see Storage beyond Telegram)
+tas bot add-storage gdrive|onedrive|dropbox|s3|folder  # ☁️ Add a drive, bucket or folder to the pool (see Storage beyond Telegram)
 tas bot endpoint <url>            # 🤖 Set a local Bot API endpoint (add --chunk-size 256M for big chunks)
 ```
 
