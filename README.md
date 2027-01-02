@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-271%20passing-success" alt="271 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-278%20passing-success" alt="278 Tests Passing">
 </p>
 
 <p align="center">
@@ -229,13 +229,15 @@ Google, Microsoft and Dropbox only let an app sign people in if the app is regis
 
 | | Register | Sign in (default) | `--login browser` needs |
 |---|---|---|---|
-| Google Drive | Google Cloud console: enable the Drive API, publish the consent screen (in "Testing" Google ends the sign-in after 7 days), create an OAuth client | type a code at google.com/device (client type "TVs and Limited Input devices"). If Google refuses that type, tas switches to the browser by itself | client type "Desktop app" |
+| Google Drive | Google Cloud console: enable the Drive API, publish the consent screen (in "Testing" Google ends the sign-in after 7 days and only listed test users can sign in), create an OAuth client of type "Desktop app" (a "Web application" client gives `redirect_uri_mismatch`) | type a code at google.com/device (client type "TVs and Limited Input devices"). If Google refuses that type, tas switches to the browser by itself | client type "Desktop app" |
 | OneDrive | Azure "App registration" for personal accounts, platform "Mobile and desktop applications", public client flows on | type a code at microsoft.com/link | redirect address `http://localhost` |
 | Dropbox | Dropbox "App console", access "App folder" | open a link, paste the code back | redirect address `http://localhost:53682/` (Dropbox wants the port exact; `--redirect-port` changes it) |
 
 `--login browser` prints a link. You sign in there and the page sends you back to tas on this computer, so nothing is typed or pasted. `--login device` and `--login code` pick the other ways. tas asks for the narrowest access each offers: only files it created in Google Drive, only its own app folder in OneDrive and Dropbox. Dropbox and OneDrive take chunks up to 150 MB and 250 MB. Uploads to Drive count against that Drive's quota, and `tas bot space` shows it.
 
-tas stores and reads back a test file before it saves anything. New chunks are spread over Telegram and every added storage, and `verify`, `drill`, pulls and mounts find each chunk where it went. The recovery point stays in Telegram, so after `tas recover` you add the storage again (its keys are never in Telegram). Tested against fake servers that check the sign-in and the calls, not against the real services yet. Remember you pay for what a bucket holds.
+tas stores and reads back a test file before it saves anything. New chunks are spread over Telegram and every added storage, and `verify`, `drill`, pulls and mounts find each chunk where it went. The recovery point stays in Telegram, so after `tas recover` you add the storage again (its keys are never in Telegram). Google Drive has been used on a real account (browser sign-in, a 45 MB file spread over Telegram and Drive, read back byte for byte). OneDrive, Dropbox and buckets are so far tested only against fake servers that check the sign-in and the calls. Remember you pay for what a bucket holds.
+
+**When a sign-in ends.** Google gives an app that is still in "Testing" 7 days, a person can revoke the access at the provider, and an app's secret can be replaced. tas then says so (`The sign-in to Google Drive has ended. Run tas bot relogin gdrive ...`) instead of a bare "HTTP 400", and `tas bot relogin [id]` signs in again under the same ID, so what is stored there is readable again. It refuses a sign-in that cannot see the chunks tas stored there (another Google account finds an empty drive; `--force` saves it anyway). `--new-app` enters a new app ID and secret. Keep the app you made for tas: a drive shows tas only the files that its own app stored, so a different app may see an empty folder. While the consent screen is in Testing, expect to run it about once a week, or publish the consent screen to remove the limit. `tas bot disable <id>` stops new chunks going to a drive and keeps its old ones readable.
 
 ## 🔬 Vault Drill
 
@@ -489,6 +491,7 @@ tas recover --token <token>       # 🧯 Rebuild your vault on a new computer fr
 tas index repair                  # 🧯 Inspect incomplete legacy index records
 tas bot add|list|enable|disable|remove  # 🤖 Manage experimental bot pool
 tas bot set-token [id]           # 🤖 Replace a bot's token (default: primary)
+tas bot relogin [id]             # ☁️ Sign in again to a drive whose sign-in ended (same ID, files stay readable)
 tas bot add-storage gdrive|onedrive|dropbox|s3|folder  # ☁️ Add a drive, bucket or folder to the pool (see Storage beyond Telegram)
 tas bot endpoint <url>            # 🤖 Set a local Bot API endpoint (add --chunk-size 256M for big chunks)
 ```
@@ -635,7 +638,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 271 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
+npm test               # Run all 278 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 

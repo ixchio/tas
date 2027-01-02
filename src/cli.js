@@ -67,6 +67,83 @@ function normalizeBotId(value) {
         .slice(0, 32) || 'bot';
 }
 
+/**
+ * Signs in to Google Drive, OneDrive or Dropbox and returns the refresh token tas keeps.
+ * `add-storage` and `relogin` both use it. `storage` holds what the entry was added with,
+ * so a renewed sign-in asks the same token address.
+ */
+async function signInToDrive({ type, options, clientId, clientSecret, storage = {} }) {
+    const provider = DRIVE_PROVIDERS[type];
+    const how = options.login;
+    if (how && !['browser', 'device', 'code'].includes(how)) throw new Error('--login must be browser, device or code');
+    if (how === 'device' && provider.flow !== 'device') throw new Error(`${provider.label} has no code-at-a-web-page sign-in. Use --login browser or --login code`);
+    if (how === 'code' && provider.flow !== 'code') throw new Error(`Only Dropbox asks you to paste a code. Use --login browser or --login device for ${provider.label}`);
+    if (options.refreshToken) return options.refreshToken;
+
+    const tokenUrl = options.tokenUrl || storage.tokenUrl || provider.tokenUrl;
+    const browser = () => browserLogin({
+        authorizeUrl: options.authUrl || provider.authorizeUrl, tokenUrl, clientId, clientSecret, scope: provider.scope,
+        ...provider.loopback,
+        ...(options.redirectPort !== undefined ? { port: Number(options.redirectPort) } : {}),
+        onUrl: ({ url, redirectUri }) => {
+            const needs = {
+                gdrive: 'The Google client must be the "Desktop app" type. If the page says redirect_uri_mismatch, make a new client of that type: a "Web application" client does not work.',
+                onedrive: 'The app must list http://localhost as a redirect address, under "Mobile and desktop applications".',
+                dropbox: `The Dropbox app must list ${redirectUri} as a redirect address.`
+            }[type];
+            ui.note(`Open this link in a browser on this computer, sign in and approve. tas waits here. ${needs}`);
+            ui.print(`  ${url}`);
+        }
+    });
+    const device = () => deviceLogin({
+        deviceUrl: options.deviceUrl || provider.deviceUrl, tokenUrl,
+        clientId, clientSecret, scope: provider.scope,
+        onCode: ({ url, code }) => ui.note(`Open ${url} and type the code ${code}, then approve. tas waits here.`)
+    });
+    const paste = async () => {
+        const { url, verifier } = pkceStart({ authorizeUrl: options.authUrl || provider.authorizeUrl, clientId });
+        ui.note('Open this link, approve, and copy the code it shows:');
+        ui.print(`  ${url}`);
+        const code = (await askSecret('Code from Dropbox', value => value ? true : 'Required')).trim();
+        return pkceFinish({ tokenUrl, clientId, code, verifier });
+    };
+
+    const mode = how || provider.flow;
+    if (mode === 'browser') return browser();
+    if (mode === 'code') return paste();
+    try {
+        return await device();
+    } catch (error) {
+        // A Google "Desktop app" client is refused before any code is shown: the browser sign-in takes it.
+        if (how === 'device' || error.phase !== 'start' || !provider.loopback) throw error;
+        ui.note(`${provider.label} would not start the code sign-in for this app (${error.message}). Trying the browser sign-in instead.`);
+        return browser();
+    }
+}
+
+/** Proves a storage works before anything is routed to it: store a file, check it, read it back, delete it. */
+async function proveStorage(entry, credentials) {
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-storage-'));
+    try {
+        const probe = path.join(probeDir, 'probe.bin');
+        const bytes = crypto.randomBytes(2048);
+        fs.writeFileSync(probe, bytes);
+        const client = new StorageClient({ ...entry, botToken: credentials });
+        const sent = await client.sendFile(probe);
+        try {
+            await client.getFileInfo(sent.fileId);
+            const back = await client.downloadFile(sent.fileId);
+            if (!back.equals(bytes)) throw new Error('it returned different bytes');
+        } finally {
+            await client.deleteMessage(sent.messageId);
+        }
+    } catch (err) {
+        throw new Error(`Could not store and read back a test file (${err.message})`);
+    } finally {
+        fs.rmSync(probeDir, { recursive: true, force: true });
+    }
+}
+
 function warnIfMultiBot(config) {
     if ((config.bots || []).filter(bot => bot.enabled !== false && isTelegramBot(bot)).length > 1) {
         ui.warn(MULTI_BOT_WARNING);
@@ -483,59 +560,12 @@ botCmd
             };
             credentials = JSON.stringify({ accessKeyId, secretAccessKey });
         } else if (DRIVE_PROVIDERS[type]) {
-            const provider = DRIVE_PROVIDERS[type];
             const { clientId, clientSecret } = app;
             storage = {
                 ...(options.apiBase ? { apiBase: options.apiBase.replace(/\/+$/, ''), ...(type === 'dropbox' ? { contentBase: options.apiBase.replace(/\/+$/, '') } : {}) } : {}),
                 ...(options.tokenUrl ? { tokenUrl: options.tokenUrl } : {})
             };
-            let refreshToken = options.refreshToken;
-            const how = options.login;
-            if (how && !['browser', 'device', 'code'].includes(how)) throw new Error('--login must be browser, device or code');
-            if (how === 'device' && provider.flow !== 'device') throw new Error(`${provider.label} has no code-at-a-web-page sign-in. Use --login browser or --login code`);
-            if (how === 'code' && provider.flow !== 'code') throw new Error(`Only Dropbox asks you to paste a code. Use --login browser or --login device for ${provider.label}`);
-            const tokenUrl = options.tokenUrl || provider.tokenUrl;
-            const browser = () => browserLogin({
-                authorizeUrl: options.authUrl || provider.authorizeUrl, tokenUrl, clientId, clientSecret, scope: provider.scope,
-                ...provider.loopback,
-                ...(options.redirectPort !== undefined ? { port: Number(options.redirectPort) } : {}),
-                onUrl: ({ url, redirectUri }) => {
-                    const needs = {
-                        gdrive: 'The Google client must be the "Desktop app" type.',
-                        onedrive: 'The app must list http://localhost as a redirect address, under "Mobile and desktop applications".',
-                        dropbox: `The Dropbox app must list ${redirectUri} as a redirect address.`
-                    }[type];
-                    ui.note(`Open this link in a browser on this computer, sign in and approve. tas waits here. ${needs}`);
-                    ui.print(`  ${url}`);
-                }
-            });
-            const device = () => deviceLogin({
-                deviceUrl: options.deviceUrl || provider.deviceUrl, tokenUrl,
-                clientId, clientSecret, scope: provider.scope,
-                onCode: ({ url, code }) => ui.note(`Open ${url} and type the code ${code}, then approve. tas waits here.`)
-            });
-            const paste = async () => {
-                const { url, verifier } = pkceStart({ authorizeUrl: options.authUrl || provider.authorizeUrl, clientId });
-                ui.note('Open this link, approve, and copy the code it shows:');
-                ui.print(`  ${url}`);
-                const code = (await askSecret('Code from Dropbox', value => value ? true : 'Required')).trim();
-                return pkceFinish({ tokenUrl, clientId, code, verifier });
-            };
-            if (!refreshToken) {
-                const mode = how || provider.flow;
-                if (mode === 'browser') refreshToken = await browser();
-                else if (mode === 'code') refreshToken = await paste();
-                else {
-                    try {
-                        refreshToken = await device();
-                    } catch (error) {
-                        // A Google "Desktop app" client is refused before any code is shown: the browser sign-in takes it.
-                        if (how === 'device' || error.phase !== 'start' || !provider.loopback) throw error;
-                        ui.note(`${provider.label} would not start the code sign-in for this app (${error.message}). Trying the browser sign-in instead.`);
-                        refreshToken = await browser();
-                    }
-                }
-            }
+            const refreshToken = await signInToDrive({ type, options, clientId, clientSecret });
             credentials = JSON.stringify({ clientId, ...(clientSecret ? { clientSecret } : {}), refreshToken });
         } else {
             if (!options.path) throw new Error('folder storage needs --path');
@@ -559,26 +589,8 @@ botCmd
             createdAt: new Date().toISOString()
         };
 
-        // Prove it works before anything is routed there: store, check, read back, delete.
-        const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-storage-'));
-        try {
-            const probe = path.join(probeDir, 'probe.bin');
-            const bytes = crypto.randomBytes(2048);
-            fs.writeFileSync(probe, bytes);
-            const client = new StorageClient({ ...entry, botToken: credentials });
-            const sent = await client.sendFile(probe);
-            try {
-                await client.getFileInfo(sent.fileId);
-                const back = await client.downloadFile(sent.fileId);
-                if (!back.equals(bytes)) throw new Error('it returned different bytes');
-            } finally {
-                await client.deleteMessage(sent.messageId);
-            }
-        } catch (err) {
-            throw new Error(`Could not store and read back a test file (${err.message})`);
-        } finally {
-            fs.rmSync(probeDir, { recursive: true, force: true });
-        }
+        // Prove it works before anything is routed there.
+        await proveStorage(entry, credentials);
 
         config.bots.push(entry);
         saveConfig(DATA_DIR, config);
@@ -587,6 +599,99 @@ botCmd
             'New chunks are routed to it like to a bot. The recovery point stays in Telegram, ' +
             'so `tas recover` needs this storage added again (`tas bot add-storage`) to read what it holds.'
         );
+    });
+
+botCmd
+    .command('relogin [id]')
+    .description('Sign in again to a Google Drive, OneDrive or Dropbox storage whose sign-in has ended, keeping its ID so what is stored there stays readable')
+    .option('--new-app', 'Ask for a new app ID and secret (after you deleted or replaced the app at the provider)')
+    .option('--client-id <id>', 'A new app id (same as --new-app; or TAS_CLIENT_ID)')
+    .option('--client-secret <secret>', 'A new app secret (Google Drive; or TAS_CLIENT_SECRET, or asked)')
+    .option('--refresh-token <token>', 'Skip the sign-in and use a token you already have')
+    .option('--redirect-port <n>', 'Port for the browser sign-in on this computer (Dropbox needs it registered exactly; default 53682)')
+    .option('--login <how>', 'browser (open a link on this computer), device (type a code at a web page) or code (paste a code, Dropbox)')
+    .option('--force', 'Save the new sign-in even when it cannot see what is stored there')
+    .option('--token-url <url>', 'Use another token address (for tests)')
+    .option('--device-url <url>', 'Use another device sign-in address (for tests)')
+    .option('--auth-url <url>', 'Use another sign-in page address (for tests)')
+    .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
+    .action(async (id, options) => {
+        const rawConfig = requireConfig(DATA_DIR);
+        const entries = rawConfig.bots || [];
+        const drives = entries.filter(bot => DRIVE_PROVIDERS[bot.type]);
+        let target;
+        if (id) {
+            target = entries.find(bot => bot.id === id);
+            if (!target) throw new Error(`Unknown storage ID: ${id}. Run \`tas bot list\` to see them`);
+            if (!DRIVE_PROVIDERS[target.type]) {
+                throw new Error(isTelegramBot(target)
+                    ? `"${id}" is a Telegram bot. For a new token run \`tas bot set-token ${id}\``
+                    : `"${id}" has no sign-in to renew. Signing in again is for Google Drive, OneDrive and Dropbox`);
+            }
+        } else if (drives.length === 1) {
+            target = drives[0];
+        } else if (!drives.length) {
+            throw new Error('No Google Drive, OneDrive or Dropbox storage is configured. Add one with `tas bot add-storage`');
+        } else {
+            throw new Error(`Several drives are configured (${drives.map(bot => bot.id).join(', ')}). Say which one: tas bot relogin <id>`);
+        }
+
+        const provider = DRIVE_PROVIDERS[target.type];
+        // A new app is checked first, so a paste that slipped shows up before the password is asked.
+        const app = options.newApp || options.clientId || options.clientSecret
+            ? await collectApp({
+                provider, options, env: process.env, interactive: Boolean(process.stdin.isTTY),
+                askText: (message, validate) => ask({ type: 'input', message, validate }),
+                askHidden: askSecret
+            })
+            : null;
+        const password = await getAndVerifyPassword(options.password, DATA_DIR);
+        const current = resolveConfig(rawConfig, password).bots.find(bot => bot.id === target.id);
+        const stored = JSON.parse(current.botToken || '{}');
+        const clientId = app ? app.clientId : stored.clientId;
+        const clientSecret = app ? app.clientSecret : stored.clientSecret;
+        if (!clientId) throw new Error(`The app ID stored for "${target.id}" is missing. Run \`tas bot relogin ${target.id} --new-app\``);
+        if (app && stored.clientId && app.clientId !== stored.clientId) {
+            ui.warn('This is a different app ID than before. A drive shows tas only the files that its own app stored, so what is already stored there may stay hidden. Keep the same app if it still exists.');
+        }
+
+        const refreshToken = await signInToDrive({ type: target.type, options, clientId, clientSecret, storage: current.storage || {} });
+        const credentials = JSON.stringify({ clientId, ...(clientSecret ? { clientSecret } : {}), refreshToken });
+        await proveStorage(current, credentials);
+
+        // A sign-in with another account or app works, but finds an empty drive. That is not "renewed".
+        const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+        db.init();
+        const sample = db.sampleChunksByBot(target.id, 3);
+        db.close();
+        if (sample.length) {
+            const client = new StorageClient({ ...current, botToken: credentials });
+            let seen = 0;
+            for (const chunk of sample) {
+                try {
+                    await client.getFileInfo(chunk.file_telegram_id || chunk.message_id);
+                    seen++;
+                } catch (error) {
+                    if (error?.response?.status !== 404) throw error;
+                }
+            }
+            if (!seen && !options.force) {
+                throw new Error(
+                    `The new sign-in cannot see the chunks tas stored in "${target.id}" (${sample.length} of ${sample.length} checked are not there). ` +
+                    'That usually means you chose another account, or another app, than before: run this again and sign in with the same one. ' +
+                    'If those chunks were deleted from the drive on purpose, add --force to save this sign-in anyway'
+                );
+            }
+        }
+
+        const config = migrateConfigToV3(rawConfig, password);
+        const bot = config.bots.find(entry => entry.id === target.id);
+        bot.encryptedBotToken = encryptBotToken(credentials, password);
+        delete bot.botToken;
+        saveConfig(DATA_DIR, config);
+        ui.done(`Signed in again to ${describeStorage(current)} as "${target.id}"`);
+        ui.note(sample.length ? 'What tas stored there is readable again.' : 'Nothing is stored there yet.');
+        ui.note('Restart a running `tas sync` or `tas mount` so it uses the new sign-in.');
     });
 
 botCmd

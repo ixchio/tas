@@ -18,6 +18,11 @@ export async function startFakeDrives({ rejectDevice = false } = {}) {
     const pkce = { challenge: null, redirect: null };
     const folders = new Map();
     let failNext = 0;
+    // Refresh tokens the server still honours. Signing in hands out the current one.
+    const validRefresh = new Set(['rt-ok']);
+    let issued = 'rt-ok';
+    let appRejected = false;
+    let renewals = 1;
 
     const server = http.createServer(async (req, res) => {
         const chunks = [];
@@ -39,20 +44,23 @@ export async function startFakeDrives({ rejectDevice = false } = {}) {
             const form = new URLSearchParams(body.toString());
             const grant = form.get('grant_type');
             if (grant === 'refresh_token') {
-                if (form.get('refresh_token') !== 'rt-ok') return send(400, { error: 'invalid_grant' });
+                if (appRejected) return send(401, { error: 'invalid_client', error_description: 'The OAuth client was not found.' });
+                if (!validRefresh.has(form.get('refresh_token'))) return send(400, { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' });
                 const token = `at-${++serial}`;
                 tokens.add(token);
                 return send(200, { access_token: token, expires_in: 3600 });
             }
             if (grant === 'urn:ietf:params:oauth:grant-type:device_code') {
                 if (++deviceAsks < 2) return send(400, { error: 'authorization_pending' });
-                return send(200, { access_token: 'x', refresh_token: 'rt-ok', expires_in: 3600 });
+                validRefresh.add(issued);
+                return send(200, { access_token: 'x', refresh_token: issued, expires_in: 3600 });
             }
             if (grant === 'authorization_code') {
                 const challenge = crypto.createHash('sha256').update(form.get('code_verifier') || '').digest('base64url');
                 if (form.get('code') !== 'pasted-code' || challenge !== pkce.challenge) return send(400, { error: 'invalid_grant' });
                 if ((form.get('redirect_uri') || null) !== pkce.redirect) return send(400, { error: 'redirect_uri_mismatch' });
-                return send(200, { access_token: 'x', refresh_token: 'rt-ok', expires_in: 3600 });
+                validRefresh.add(issued);
+                return send(200, { access_token: 'x', refresh_token: issued, expires_in: 3600 });
             }
             return send(400, { error: 'unsupported_grant_type' });
         }
@@ -131,6 +139,12 @@ export async function startFakeDrives({ rejectDevice = false } = {}) {
     return {
         url, files, log, tokens,
         failNext(count) { failNext = count; },
+        /** Google ends every sign-in (a Testing app after 7 days). The next sign-in gets a new token. */
+        endSignIns() { validRefresh.clear(); issued = `rt-${++renewals}`; },
+        /** The app's id or secret stops being accepted (deleted, or the secret was replaced). */
+        rejectApp() { appRejected = true; },
+        acceptApp() { appRejected = false; },
+        allowToken(token) { validRefresh.add(token); },
         close: () => new Promise(resolve => server.close(resolve))
     };
 }

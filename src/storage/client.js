@@ -59,17 +59,38 @@ export class StorageClient {
 
     setChatId() { /* a storage has no chat */ }
 
+    /**
+     * Runs one request. When a drive says its sign-in has ended (the person's approval ran out,
+     * or the app's ID or secret is no longer accepted), the error says what to run, so that
+     * "failed (HTTP 400)" is never the last word.
+     */
+    async guard(operation) {
+        try {
+            return await operation();
+        } catch (error) {
+            if (error?.signInEnded && !error.tasHint) {
+                const id = this.bot.id;
+                const fix = error.signInEnded === 'app'
+                    ? `The app ID or secret for ${describeStorage(this.bot)} is no longer accepted. Run \`tas bot relogin ${id} --new-app\` to enter them again`
+                    : `The sign-in to ${describeStorage(this.bot)} has ended. Run \`tas bot relogin ${id}\` to sign in again, and what is stored there is readable again`;
+                error.message = `${fix} (${error.message})`;
+                error.tasHint = true;
+            }
+            throw error;
+        }
+    }
+
     keyFor(id) { return this.backend.nativeIds ? id : `chunks/${id}`; }
 
     async sendFile(filePath, caption = '', options = {}) {
         const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
-        const stored = await withRetry(() => this.backend.put(this.keyFor(id), filePath));
+        const stored = await this.guard(() => withRetry(() => this.backend.put(this.keyFor(id), filePath)));
         const finalId = typeof stored === 'string' ? stored : id; // Google Drive names its own files
         return { messageId: finalId, fileId: finalId, timestamp: Math.floor(Date.now() / 1000) };
     }
 
     async downloadFile(fileId) {
-        return withRetry(() => this.backend.get(this.keyFor(fileId)));
+        return this.guard(() => withRetry(() => this.backend.get(this.keyFor(fileId))));
     }
 
     async downloadFileToPath(fileId, destPath) {
@@ -80,12 +101,12 @@ export class StorageClient {
 
     /** Asks whether the object is still there. Rejects with a 404 when it is not. */
     async getFileInfo(fileId) {
-        const { size } = await withRetry(() => this.backend.head(this.keyFor(fileId)));
+        const { size } = await this.guard(() => withRetry(() => this.backend.head(this.keyFor(fileId))));
         return { file_id: fileId, file_size: size, file_path: this.keyFor(fileId) };
     }
 
     /** Used and total bytes, when the service says. */
-    async quota() { return this.backend.quota ? this.backend.quota() : null; }
+    async quota() { return this.backend.quota ? this.guard(() => this.backend.quota()) : null; }
 
     async deleteMessage(messageId) {
         try {
