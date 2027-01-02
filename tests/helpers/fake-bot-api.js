@@ -12,6 +12,9 @@
  */
 
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const ok = (res, result) => {
     res.setHeader('content-type', 'application/json');
@@ -23,7 +26,14 @@ const bad = (res, code, description, extra = {}) => {
     res.end(JSON.stringify({ ok: false, error_code: code, description, ...extra }));
 };
 
-export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = { id: 42, username: 'alice', first_name: 'Alice' } } = {}) {
+/**
+ * `local: true` behaves like `telegram-bot-api --local`: no size limits, and getFile
+ * answers with the absolute path of a file it keeps on disk. Otherwise it behaves
+ * like the hosted API: documents over 50 MB are refused, and getFile refuses files
+ * over 20 MiB.
+ */
+export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = { id: 42, username: 'alice', first_name: 'Alice' }, local = false } = {}) {
+    const localDir = local ? fs.mkdtempSync(path.join(os.tmpdir(), 'fake-local-api-')) : null;
     const state = {
         counter: 100,
         messages: new Map(),     // `${token}|${chat}|${id}` -> message
@@ -83,6 +93,7 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
                 return ok(res, queued);
             }
             case 'sendDocument': {
+                if (!local && upload.bytes.length > 50 * 1000 * 1000) return bad(res, 413, 'Request Entity Too Large');
                 const id = ++state.counter;
                 const fileId = `${usernameOf(token)}-file-${id}`;
                 const message = {
@@ -93,7 +104,9 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
                     document: { file_id: fileId, file_unique_id: `u${id}`, file_name: upload.name, file_size: upload.bytes.length }
                 };
                 state.messages.set(key(id), message);
-                state.files.set(fileId, { token, bytes: upload.bytes, path: `documents/file_${id}`, messageKey: key(id) });
+                const filePath = local ? path.join(localDir, `file_${id}`) : `documents/file_${id}`;
+                if (local) fs.writeFileSync(filePath, upload.bytes);
+                state.files.set(fileId, { token, bytes: upload.bytes, path: filePath, messageKey: key(id) });
                 return ok(res, message);
             }
             case 'sendMessage': {
@@ -104,6 +117,7 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
             case 'getFile': {
                 const file = state.files.get(fields.file_id);
                 if (!file || file.token !== token) return bad(res, 400, 'Bad Request: wrong file_id or the file is temporarily unavailable');
+                if (!local && file.bytes.length > 20 * 1024 * 1024) return bad(res, 400, 'Bad Request: file is too big');
                 return ok(res, { file_id: fields.file_id, file_unique_id: 'u', file_size: file.bytes.length, file_path: file.path });
             }
             case 'deleteMessage': {
@@ -184,7 +198,10 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
             const message = [...state.messages.values()].find(item => item.message_id === Number(messageId));
             state.files.delete(message.document.file_id);
         },
-        close: () => new Promise(resolve => server.close(resolve))
+        close: () => new Promise(resolve => server.close(() => {
+            if (localDir) fs.rmSync(localDir, { recursive: true, force: true });
+            resolve();
+        }))
     };
     return api;
 }
