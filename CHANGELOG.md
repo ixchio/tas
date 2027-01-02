@@ -2,6 +2,20 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.6.0] - 2027-01-02
+
+The stored format did not change. A chunk's place is still a bot ID, a message ID and a file ID in the index, and storage other than Telegram uses the same three.
+
+### Added — Storage beyond Telegram, routed like bots
+- **`tas bot add-storage s3`** adds any S3-compatible bucket to the pool: Google Cloud Storage (with its interoperability keys), Backblaze B2, Cloudflare R2, Wasabi, AWS S3, MinIO. `--endpoint`, `--bucket`, `--region`, `--prefix`, `--access-key`, and the secret key from `--secret-key`, `TAS_S3_SECRET_KEY`, or a prompt. No SDK was added: requests are signed with AWS Signature Version 4, checked against the example in AWS's documentation.
+- **`tas bot add-storage folder --path <dir>`** keeps chunks in a folder: a USB disk, a NAS share, or the folder Google Drive, OneDrive or Dropbox keeps in sync, which puts your files in those clouds with no login inside tas.
+- **The same routing as bots.** Chunks are spread over every enabled bot and storage, each chunk remembers where it went, and `verify`, `drill --census`, pulls, mounts and deletes reach it there. The keys are encrypted with your password like bot tokens.
+- **A test file goes in and comes back first.** A storage that cannot store and return it is refused and nothing is saved.
+- **The recovery point stays in Telegram**, because only a Telegram chat can pin it and only a bot token can find it. `tas recover` says which storage must be added again, since its keys were never stored in Telegram. `tas bot list` shows each storage without its secret.
+- **249 passing tests**, 6 of them new, against a fake S3 that recomputes each request's signature.
+
+Not tried against a real bucket or a real Google Drive folder. Google Drive's own API (a login with OAuth) is not built: use its desktop folder with `folder` storage.
+
 ## [3.5.0] - 2027-01-02
 
 The stored format did not change: every chunk already records its own size, and a chunk's 64-byte header says only its place in the file. TAS 3.4 reads what 3.5 stores, as long as it is given the same local Bot API server.

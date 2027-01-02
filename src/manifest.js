@@ -44,6 +44,7 @@ export function describeVault(config) {
             username: bot.username || null,
             chatId: bot.chatId ?? null,
             customApiUrl: bot.customApiUrl || null,
+            ...(bot.type && bot.type !== 'telegram' ? { type: bot.type, storage: bot.storage || null } : {}),
             enabled: bot.enabled !== false
         }))
     };
@@ -91,7 +92,8 @@ function encodeManifest(snapshot, password, maxBytes) {
  * primary (or first enabled) bot.
  */
 function recoveryBotId(pool, config, previous, routingKey) {
-    const enabled = getBotEntries(config || {}).filter(bot => bot.enabled !== false);
+    // Only a Telegram chat can pin the recovery point, and only a bot token can find it.
+    const enabled = getBotEntries(config || {}).filter(bot => bot.enabled !== false && (!bot.type || bot.type === 'telegram'));
     if (previous?.botId && enabled.some(bot => bot.id === previous.botId)) return previous.botId;
     const home = enabled.find(bot => bot.id === 'primary') || enabled[0];
     return home ? home.id : pool.selectBotId(routingKey, 0);

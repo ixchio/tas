@@ -9,6 +9,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - `src/telegram/client.js` — Telegram Bot API wrapper with retry + rate limiting
 - `src/telegram/network.js` — Classifies network failures vs rejected tokens; raises Node's 250 ms connect limit
 - `src/telegram/pool.js` — Stable multi-bot routing and per-bot ownership
+- `src/storage/` — Storage beyond Telegram: `client.js` (a Telegram-shaped client over a backend), `s3.js` (SigV4 S3 client, no SDK), `folder.js`. A bot entry with `type` `s3` or `folder` is routed by the pool like a bot; its id is stored as both message id and file id
 - `src/manifest.js` — Encrypted remote index backup/rebuild; the newest copy is pinned in the chat
 - `src/recover.js` — Rebuild a vault from a bot token and the password (pinned recovery point)
 - `src/proof/` — `tas drill`: chunk fingerprints, sampling windows and ledger (`drill.js`), exact upper bound on damaged chunks (`bound.js`), parallel census (`census.js`)
@@ -33,7 +34,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 
 ## Testing
 - `npm test` runs all tests via `node --test tests/*.test.js`
-- 243 tests cover big chunks on a local Bot API server, chunk fingerprints, the drill's sampling statistics, recovery from a pinned message (fake Bot API over HTTP), a full push/drill/wipe/recover/pull run through the CLI, file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
+- 249 tests cover storage beyond Telegram (S3 and folders), big chunks on a local Bot API server, chunk fingerprints, the drill's sampling statistics, recovery from a pinned message (fake Bot API over HTTP), a full push/drill/wipe/recover/pull run through the CLI, file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
 - Telegram network tests use local fakes (`tests/helpers/fake-bot-api.js` speaks the Bot API over HTTP, `tests/helpers/memory-pool.js` is an in-memory pool); the suite never requires a live bot token
 
 ## Common Pitfalls
@@ -50,6 +51,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - Anything `tas drill --notify` sends to Telegram carries counts only, never a file name. Telegram reads that message
 - `TAS_TMP_DIR` is removed by an upload as soon as it is empty, so code that puts a scratch folder there must create the parent first
 - The recovery point stays with one bot (`recoveryBotId` in `manifest.js`), so one token can find it; `tas recover` and the drill still try every bot they are given. `writeRemoteManifest` pins the new manifest, then unpins and deletes the previous one. Pinning is best effort: a chat that refuses pins still has its recovery point, and `config.remoteManifest.pinned` says which
+- Only Telegram bots can hold the recovery point (`recoveryBotId`); storage entries have no chat, so config checks and `buildVaultConfig` must skip them. Their keys are encrypted in `encryptedBotToken` as JSON and never go in the manifest
 - Version in `src/utils/branding.js` must match `package.json` version
 - `Chunker` class in `chunker.js` is dead code — superseded by streaming chunker in `index.js`
 - `formatBytes` still has 3 implementations: `cli.js`, `branding.js` (as `formatSize`), `progress.js`

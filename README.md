@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-243%20passing-success" alt="243 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-249%20passing-success" alt="249 Tests Passing">
 </p>
 
 <p align="center">
@@ -204,7 +204,23 @@ TAS_DATA_DIR=~/.tas-new tas recover --token 123456:ABC...   # asks for your pass
 
 Each time TAS saves the index, Telegram leaves a small "pinned" line in the chat. That is expected, and pins never make a sound. `tas status` and `tas doctor` say whether the newest recovery point is pinned. A vault last saved by TAS 3.3 or older has nothing pinned until its next push or `tas index backup`, so keep its `config.json` until then. Some chats may refuse pins; TAS then says so and recovery needs `config.json` as before.
 
-### 🔬 Vault Drill
+### ☁️ Storage Beyond Telegram
+
+Chunks can also go to a bucket or a folder, routed the same way as bots:
+
+```bash
+# Google Cloud Storage, Backblaze B2, Cloudflare R2, Wasabi, AWS S3, MinIO
+tas bot add-storage s3 --endpoint https://storage.googleapis.com --bucket my-vault \
+    --access-key GOOG1E... --name gcs          # the secret key is asked, or set TAS_S3_SECRET_KEY
+
+# A folder: USB disk, NAS, or the folder Google Drive / OneDrive / Dropbox syncs
+tas bot add-storage folder --path ~/GoogleDrive/tas --name drive
+tas bot list
+```
+
+tas stores and reads back a test file before it saves anything. New chunks are spread over Telegram and every added storage, and `verify`, `drill`, pulls and mounts find each chunk where it went. The recovery point stays in Telegram, so after `tas recover` you add the storage again (its keys are never in Telegram). Not tried against real services yet, and Google Drive's own login API is not built: use its desktop folder. Remember you pay for what a bucket holds.
+
+## 🔬 Vault Drill
 
 Telegram makes no promise about the chunks it holds, so TAS checks instead of hoping. Since 3.4 every new chunk gets a SHA-256 fingerprint when it is uploaded, kept in the index and in the recovery point. `tas drill` reads a random sample of chunks back, compares each one with its fingerprint, and says how sure that makes you.
 
@@ -456,6 +472,7 @@ tas recover --token <token>       # 🧯 Rebuild your vault on a new computer fr
 tas index repair                  # 🧯 Inspect incomplete legacy index records
 tas bot add|list|enable|disable|remove  # 🤖 Manage experimental bot pool
 tas bot set-token [id]           # 🤖 Replace a bot's token (default: primary)
+tas bot add-storage s3|folder    # ☁️ Add a bucket or folder to the pool (see Storage beyond Telegram)
 tas bot endpoint <url>            # 🤖 Set a local Bot API endpoint (add --chunk-size 256M for big chunks)
 ```
 
@@ -601,7 +618,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 243 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
+npm test               # Run all 249 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 

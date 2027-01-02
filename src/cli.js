@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { TelegramClient } from './telegram/client.js';
 import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
+import { StorageClient, isTelegramBot, describeStorage, STORAGE_TYPES } from './storage/client.js';
 import { Encryptor } from './crypto/encryption.js';
 import { Compressor } from './utils/compression.js';
 import { FileIndex } from './db/index.js';
@@ -64,7 +65,7 @@ function normalizeBotId(value) {
 }
 
 function warnIfMultiBot(config) {
-    if ((config.bots || []).filter(bot => bot.enabled !== false).length > 1) {
+    if ((config.bots || []).filter(bot => bot.enabled !== false && isTelegramBot(bot)).length > 1) {
         ui.warn(MULTI_BOT_WARNING);
     }
 }
@@ -77,6 +78,7 @@ function migrateConfigToV3(rawConfig, password) {
         username: bot.username,
         ...(bot.customApiUrl ? { customApiUrl: bot.customApiUrl } : {}),
         ...(bot.chunkSize ? { chunkSize: bot.chunkSize } : {}),
+        ...(bot.type && bot.type !== 'telegram' ? { type: bot.type, storage: bot.storage } : {}),
         enabled: bot.enabled !== false,
         createdAt: bot.createdAt || new Date().toISOString()
     }));
@@ -347,9 +349,11 @@ botCmd
         ui.title(ui.count(bots.length, 'bot'));
         ui.table(bots.map(bot => [
             bot.id,
-            bot.username ? `@${String(bot.username).replace(/^@/, '')}` : 'username unknown',
+            isTelegramBot(bot)
+                ? (bot.username ? `@${String(bot.username).replace(/^@/, '')}` : 'username unknown')
+                : describeStorage(bot),
             bot.enabled === false ? 'disabled' : 'enabled',
-            `chat ${bot.chatId}`,
+            isTelegramBot(bot) ? `chat ${bot.chatId}` : bot.type,
             ui.count(db ? db.countChunksByBot(bot.id) : 0, 'chunk'),
             `${db ? db.countPendingChunksByBot(bot.id) : 0} pending`
         ]));
@@ -422,6 +426,92 @@ botCmd
             { parse_mode: 'Markdown' }
         );
         ui.done(`Added @${info.username} as bot ID "${id}"`);
+    });
+
+botCmd
+    .command('add-storage <type>')
+    .description(`Add storage beyond Telegram to the pool (${STORAGE_TYPES.join(' or ')}); chunks are routed to it like to a bot`)
+    .option('--name <id>', 'Stable storage ID (letters, numbers, _ and -)')
+    .option('--endpoint <url>', 's3: the service address, e.g. https://storage.googleapis.com')
+    .option('--bucket <name>', 's3: bucket name')
+    .option('--region <region>', 's3: region (Cloudflare R2 uses auto)')
+    .option('--prefix <folder>', 's3: folder inside the bucket', 'tas')
+    .option('--access-key <id>', 's3: access key id (or TAS_S3_ACCESS_KEY)')
+    .option('--secret-key <secret>', 's3: secret key (or TAS_S3_SECRET_KEY, or asked)')
+    .option('--virtual-host', 's3: put the bucket in the host name instead of the path')
+    .option('--path <directory>', 'folder: where to keep chunks, e.g. a synced Google Drive folder')
+    .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
+    .action(async (type, options) => {
+        if (!STORAGE_TYPES.includes(type)) throw new Error(`Storage type must be ${STORAGE_TYPES.join(' or ')}`);
+        const rawConfig = requireConfig(DATA_DIR);
+        const password = await getAndVerifyPassword(options.password, DATA_DIR);
+
+        let storage;
+        let credentials = '{}';
+        if (type === 's3') {
+            const accessKeyId = options.accessKey || process.env.TAS_S3_ACCESS_KEY;
+            let secretAccessKey = options.secretKey || process.env.TAS_S3_SECRET_KEY;
+            if (!options.endpoint || !options.bucket) throw new Error('s3 storage needs --endpoint and --bucket');
+            if (!accessKeyId) throw new Error('s3 storage needs --access-key (or TAS_S3_ACCESS_KEY)');
+            if (!secretAccessKey) secretAccessKey = (await askSecret('Secret key', value => value ? true : 'Required')).trim();
+            storage = {
+                endpoint: options.endpoint.replace(/\/+$/, ''),
+                bucket: options.bucket,
+                region: options.region || 'us-east-1',
+                prefix: options.prefix || '',
+                ...(options.virtualHost ? { virtualHost: true } : {})
+            };
+            credentials = JSON.stringify({ accessKeyId, secretAccessKey });
+        } else {
+            if (!options.path) throw new Error('folder storage needs --path');
+            storage = { directory: path.resolve(options.path) };
+            fs.mkdirSync(storage.directory, { recursive: true });
+        }
+
+        const config = migrateConfigToV3(rawConfig, password);
+        const base = normalizeBotId(options.name || (type === 's3' ? options.bucket : path.basename(storage.directory)));
+        let id = base;
+        let suffix = 2;
+        while (config.bots.some(bot => bot.id === id)) id = `${base.slice(0, 28)}-${suffix++}`;
+        const entry = {
+            id,
+            type,
+            storage,
+            encryptedBotToken: encryptBotToken(credentials, password),
+            chatId: null,
+            username: null,
+            enabled: true,
+            createdAt: new Date().toISOString()
+        };
+
+        // Prove it works before anything is routed there: store, check, read back, delete.
+        const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-storage-'));
+        try {
+            const probe = path.join(probeDir, 'probe.bin');
+            const bytes = crypto.randomBytes(2048);
+            fs.writeFileSync(probe, bytes);
+            const client = new StorageClient({ ...entry, botToken: credentials });
+            const sent = await client.sendFile(probe);
+            try {
+                await client.getFileInfo(sent.fileId);
+                const back = await client.downloadFile(sent.fileId);
+                if (!back.equals(bytes)) throw new Error('it returned different bytes');
+            } finally {
+                await client.deleteMessage(sent.messageId);
+            }
+        } catch (err) {
+            throw new Error(`Could not store and read back a test file (${err.message})`);
+        } finally {
+            fs.rmSync(probeDir, { recursive: true, force: true });
+        }
+
+        config.bots.push(entry);
+        saveConfig(DATA_DIR, config);
+        ui.done(`Added ${describeStorage(entry)} as "${id}"`);
+        ui.note(
+            'New chunks are routed to it like to a bot. The recovery point stays in Telegram, ' +
+            'so `tas recover` needs this storage added again (`tas bot add-storage`) to read what it holds.'
+        );
     });
 
 async function setBotEnabled(id, enabled, options) {
@@ -866,7 +956,13 @@ program
                 ['chunks', `${ui.count(manifest.chunks.length, 'chunk')}, ${ui.count((manifest.fingerprints || []).length, 'fingerprint')}`],
                 ['saved', ui.when(new Date(manifest.createdAt))]
             ]);
-            for (const meta of missingBots) {
+            for (const meta of missingBots.filter(bot => bot.type && bot.type !== 'telegram')) {
+                ui.warn(
+                    `Storage "${meta.id}" (${describeStorage(meta)}) also held chunks`,
+                    'Add it back with `tas bot add-storage` to read them. Its keys were never stored in Telegram.'
+                );
+            }
+            for (const meta of missingBots.filter(bot => !bot.type || bot.type === 'telegram')) {
                 ui.warn(
                     `Bot "${meta.id}"${meta.username ? ` (@${meta.username})` : ''} also held chunks, and no token was given for it`,
                     'Their files cannot be read until it is added back with `tas bot add`.'
@@ -2184,7 +2280,7 @@ program
                     errors.push({
                         file: file.filename,
                         chunk: chunks[states.indexOf('missing')].chunk_index,
-                        error: 'File deleted from Telegram'
+                        error: 'A chunk is gone from where it was stored'
                     });
                 } else if (states.includes('unreachable')) {
                     fileValid = false;
@@ -2797,14 +2893,15 @@ program
                 if (config.configVersion === 3 && Array.isArray(config.bots)) {
                     const enabled = config.bots.filter(bot => bot.enabled !== false).length;
                     ok(`Config v3 (${config.bots.length} bot(s), ${enabled} enabled)`);
-                    if (enabled > 1) warn('Experimental multi-bot mode enabled', MULTI_BOT_WARNING);
+                    const telegramEnabled = config.bots.filter(bot => bot.enabled !== false && isTelegramBot(bot)).length;
+                    if (telegramEnabled > 1) warn('Experimental multi-bot mode enabled', MULTI_BOT_WARNING);
                 }
                 else if (config.configVersion === 2) ok('Config v2 (encrypted token)');
                 else if (config.botToken) warn('Config v1 (plaintext token)', 'Re-run `tas init` to encrypt token');
                 else fail('Config invalid', 'Missing bot token');
 
                 configuredBots = getBotEntries(config);
-                if (configuredBots.length > 0 && configuredBots.every(bot => bot.chatId !== undefined && bot.chatId !== null)) {
+                if (configuredBots.length > 0 && configuredBots.filter(isTelegramBot).every(bot => bot.chatId !== undefined && bot.chatId !== null)) {
                     ok(`Storage chats configured: ${configuredBots.length}`);
                 }
                 else fail('Chat ID missing', 'Run `tas init`');
