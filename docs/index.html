@@ -1,315 +1,252 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TAS — Telegram as Storage</title>
-  <meta name="description" content="Experimental local-first encrypted file transport over Telegram bots. Open source; no durability guarantee.">
-  <meta name="theme-color" content="#0a0a0a">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <title>tas: Telegram sees static. You see your stuff.</title>
+  <meta name="description" content="Encrypted file storage in your own Telegram chat. Your files are locked on your computer first. Experimental, and not a backup.">
+  <meta name="theme-color" content="#0d0d10" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f3ec" media="(prefers-color-scheme: light)">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ixchio.github.io/tas/">
+  <meta property="og:title" content="tas: Telegram sees static. You see your stuff.">
+  <meta property="og:description" content="Encrypted file storage in your own Telegram chat. Flip a switch and see it the way Telegram does.">
+  <meta property="og:image" content="https://ixchio.github.io/tas/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="fonts/departure-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/commit-latin-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/style.css">
+  <script>document.documentElement.className = 'js';</script>
+  <script src="js/seal.js" defer></script>
+  <script src="js/main.js" defer></script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to the content</a>
 
-  <!-- NAV -->
-  <nav>
-    <div class="nav-inner">
-      <a href="#" class="nav-brand">TAS</a>
-      <div class="nav-links">
-        <a href="#origin">Origin</a>
-        <a href="#how">How</a>
-        <a href="#features">Features</a>
-        <a href="#security">Security</a>
-        <a href="#install">Install</a>
-        <button class="theme-btn" onclick="Theme.toggle()">Dark</button>
+  <header class="bar">
+    <a class="brand" href="#top" aria-label="tas, back to the top">
+      <svg class="mark" viewBox="0 0 16 8" shape-rendering="crispEdges" aria-hidden="true"><path fill="#e968a1" d="M4 0h2v1h-2zM10 0h2v1h-2zM4 1h2v1h-2zM10 1h2v1h-2zM7 5h2v1h-2zM6 7h1v1h-1zM9 7h1v1h-1z"/><path fill="#a980f5" d="M6 0h4v1h-4zM2 1h2v1h-2zM6 1h4v1h-4zM12 1h2v1h-2zM1 2h1v1h-1zM7 2h2v1h-2zM14 2h1v1h-1zM0 3h5v1h-5zM6 3h4v1h-4zM11 3h5v1h-5zM3 4h2v1h-2zM6 4h1v1h-1zM9 4h1v1h-1zM11 4h2v1h-2zM2 5h1v1h-1zM4 5h3v1h-3zM9 5h3v1h-3zM13 5h1v1h-1zM4 6h1v1h-1zM7 6h2v1h-2zM11 6h1v1h-1zM4 7h2v1h-2zM7 7h2v1h-2zM10 7h2v1h-2z"/></svg>
+      <span>tas</span>
+    </a>
+    <nav aria-label="Site">
+      <a href="https://github.com/ixchio/tas/blob/main/docs/guide.md">docs</a>
+      <a href="https://github.com/ixchio/tas">github</a>
+      <a href="https://www.npmjs.com/package/@nightowne/tas-cli">npm</a>
+    </nav>
+    <button class="switch" type="button" aria-pressed="false" aria-label="See this page the way Telegram sees a file">
+      <span class="you">you</span><span class="track" aria-hidden="true"><span class="knob"></span></span><span class="tg">telegram</span>
+    </button>
+  </header>
+  <p class="banner" hidden>Telegram gets this much: how big, how many, when. Never what. <button type="button">decrypt (Esc)</button></p>
+  <p class="skip announce" role="status"></p>
+
+  <main id="main">
+
+    <section class="hero" id="top">
+      <button class="crest" type="button" aria-label="The tas mark. Press for the mark of another vault.">
+        <svg class="mark" viewBox="0 0 16 8" shape-rendering="crispEdges" aria-hidden="true"><path fill="#e968a1" d="M4 0h2v1h-2zM10 0h2v1h-2zM4 1h2v1h-2zM10 1h2v1h-2zM7 5h2v1h-2zM6 7h1v1h-1zM9 7h1v1h-1z"/><path fill="#a980f5" d="M6 0h4v1h-4zM2 1h2v1h-2zM6 1h4v1h-4zM12 1h2v1h-2zM1 2h1v1h-1zM7 2h2v1h-2zM14 2h1v1h-1zM0 3h5v1h-5zM6 3h4v1h-4zM11 3h5v1h-5zM3 4h2v1h-2zM6 4h1v1h-1zM9 4h1v1h-1zM11 4h2v1h-2zM2 5h1v1h-1zM4 5h3v1h-3zM9 5h3v1h-3zM13 5h1v1h-1zM4 6h1v1h-1zM7 6h2v1h-2zM11 6h1v1h-1zM4 7h2v1h-2zM7 7h2v1h-2zM10 7h2v1h-2z"/></svg>
+      </button>
+      <p class="crest-note" aria-live="polite">Every vault gets its own mark. Press it.</p>
+      <h1>Telegram <br class="narrow">sees static. <em>You see <br class="narrow">your stuff.</em></h1>
+      <p class="lead">tas locks your files on your own computer, then parks them in a private chat with your own bot. No tas server. No tas account. No subscription. Just you, a bot, and a password you really should not forget.</p>
+      <div class="install">
+        <code><span class="prompt" aria-hidden="true">$ </span>npm install -g <span class="nw">@nightowne/tas-cli</span></code>
+        <button type="button" data-copy="npm install -g @nightowne/tas-cli">copy</button>
       </div>
-    </div>
-  </nav>
+      <p class="meta">Node 18 or newer. Tested on Linux. MIT. Experimental, and <a class="nw" href="#catch">not a backup</a>.</p>
+      <p class="hint">Psst. Flip the switch at the top to see this page the way Telegram sees your files.</p>
+    </section>
 
-
-  <!-- HERO -->
-  <section class="hero">
-    <div class="w">
-      <p class="hero-sub">Open source · MIT · v3.8.0 · experimental</p>
-      <h1>Your files encrypted.<br>Transported through Telegram.<br>Indexed locally.</h1>
-      <p class="hero-lead">TAS is an experimental local-first CLI with AES-256-GCM content encryption, resumable 19 MiB chunks, encrypted index recovery, native FUSE mount, sync, and multi-bot routing. It is not an unlimited-storage or durability service.</p>
-      <div class="hero-actions">
-        <a href="https://github.com/ixchio/tas" class="btn-p">GitHub</a>
-        <a href="#install" class="btn-s">Get started</a>
-      </div>
-      <div class="install-cmd" onclick="copyInstall(this)">
-        <code>npm i -g @nightowne/tas-cli</code>
-        <span class="copy-hint">copy</span>
-      </div>
-    </div>
-  </section>
-
-
-  <!-- ORIGIN -->
-  <section id="origin">
-    <div class="w reveal">
-      <small>Origin</small>
-      <h2>This started with a spreadsheet I didn't want Google to read.</h2>
-      <div class="prose">
-        <p>I had a tax spreadsheet, a folder of scanned contracts, and a growing paranoia about what Google does with files sitting in Drive. They scan them. It's in the terms. They scan your documents to serve you better ads. That's the deal.</p>
-        <p>Dropbox wants twelve dollars a month. iCloud is fine if you live inside Apple's ecosystem and don't mind another monthly charge. Mega gives you 20 gigs for free with closed-source encryption — you're trusting a company in New Zealand that's been through multiple ownership changes to keep your files safe and honest.</p>
-        <p>I started exploring whether an existing messaging API could act as an encrypted blob transport. Telegram's Bot API can send documents, but it provides TAS no storage quota, retention SLA, recovery service, or promise that bots/accounts will remain available.</p>
-        <p>So I wrote a CLI that compresses files, encrypts them locally with AES-256-GCM, splits them into 19 MiB payload chunks, and uploads them to bot chats. New chunks omit the user filename and original size from Telegram-visible fields. Telegram still observes timing, bot/chat identity, encrypted sizes, and chunk counts.</p>
-        <p>That was the first version. Then I added FUSE mounting so you can drag files in like a regular folder. Then folder sync, so changes upload automatically. Then expiring share links with a download page. Then resume for interrupted uploads, integrity verification, JSON output for scripting, and a diagnostics command. It became a real tool.</p>
-        <p>This does not replace proper backups. Telegram is a messaging app, not a storage provider, and its current Bot Developer Terms may restrict cloud-storage use cases. Use TAS at your own risk and only alongside a tested independent backup.</p>
-      </div>
-    </div>
-  </section>
-
-
-  <!-- HOW IT WORKS -->
-  <section id="how">
-    <div class="w reveal">
-      <small>How it works</small>
-      <h2>Local encryption. Telegram transport. Nothing in between.</h2>
-      <div class="prose">
-        <p>Every file goes through the same pipeline before it touches the network.</p>
-      </div>
-
-      <div class="pipeline">
-        <div class="step"><span class="step-num">1</span><strong>Compress</strong><br>Gzip level 6. Skipped automatically for formats that don't benefit — mp4, zip, jpg, pdf, and about 30 others.</div>
-        <div class="step"><span class="step-num">2</span><strong>Encrypt</strong><br>AES-256-GCM with a key derived from your password via PBKDF2-SHA512 at 600,000 iterations. Random 32-byte salt and 12-byte IV per file.</div>
-        <div class="step"><span class="step-num">3</span><strong>Chunk</strong><br>Stage 19 MiB encrypted payloads with a 64-byte metadata-free public routing header, keeping each document below the hosted 20 MB getFile limit.</div>
-        <div class="step"><span class="step-num">4</span><strong>Upload</strong><br>Persist each result in SQLite, serialize sends per bot, retry transient failures, and automatically resume staged sync uploads after a restart.</div>
-      </div>
-
-      <div class="prose" style="margin-top: 40px">
-        <p>Downloads reverse the process into a private temporary file. TAS verifies the SHA-256 hash before replacing the destination, so a failed or corrupted transfer does not overwrite a good local copy.</p>
-      </div>
-
-      <div class="zk-box">
-        <p class="zk-label">What Telegram sees in your bot chat</p>
-        <code>chunk-000000.tas — 12.4 MB — tas:c1:42:1/2</code>
-        <p class="zk-note">No user filename or original size. Encrypted content; traffic metadata remains visible.</p>
-      </div>
-    </div>
-  </section>
-
-
-  <!-- FEATURES -->
-  <section id="features">
-    <div class="w reveal">
-      <small>Capabilities</small>
-      <h2>It does more than you'd expect from a CLI.</h2>
-
-      <div class="feat-list">
-        <div class="feat-item">
-          <h3>FUSE mount</h3>
-          <p>Run <code>tas mount ~/cloud</code> on a validated Linux/libfuse host or a Mac with current macFUSE and Xcode Command Line Tools. Desktop and SMB metadata operations are supported. Service access stays opt-in with <code>--allow-other</code>; nested sync paths are real virtual directories and writes are disk-backed.</p>
+    <section id="feed">
+      <h2>Go on. Feed it your weirdest file.</h2>
+      <p>It never leaves this tab, and there is no server to send it to. What you get back is the real mark tas gives that file.</p>
+      <noscript><p class="fine">This part needs JavaScript. The rest of the page does not.</p></noscript>
+      <div class="machine">
+        <label class="drop">
+          <input type="file">
+          <strong>Drop a file here</strong>
+          <span>or press to choose one. Your tax returns stay right where they are.</span>
+        </label>
+        <p class="sample">No file handy? <button type="button">Use definitely_final_v7.pdf</button></p>
+        <div class="views">
+          <div class="view you-view">
+            <h3>You see</h3>
+            <p class="file"><svg class="mark seal" viewBox="0 0 8 2" aria-hidden="true"></svg><span class="name">definitely_final_v7.pdf</span><span class="size">2.1 MB</span></p>
+            <p class="sha">sha-256</p>
+          </div>
+          <div class="view tg-view">
+            <h3>Telegram sees</h3>
+            <p class="file"><span class="grey" aria-hidden="true">▚▓░▒▙▛▞▒</span><span class="name">chunk-000000.tas</span><span class="size">tas:c1:42:1/1</span></p>
+            <p class="bytes">inside: static</p>
+          </div>
         </div>
-        <div class="feat-item">
-          <h3>Folder sync</h3>
-          <p>Register a directory with <code>tas sync add</code> and TAS watches for changes. On startup it resumes valid staged uploads, reports scan and verification progress, then uploads new and modified files with debouncing. Startup remains interruptible with Ctrl+C.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Expiring share links</h3>
-          <p>Generate a one-time download URL that expires after a set duration or download count. TAS spins up a local HTTP server and decrypts on-the-fly. The recipient gets the file. They never get your password.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Tags and search</h3>
-          <p>Organize files with arbitrary tags. Search by name or tag with fuzzy matching. All metadata lives in a local SQLite database — fast, offline, and yours.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Resume interrupted uploads</h3>
-          <p>Connection dropped at chunk 14 of 20? <code>tas sync start</code> picks up from chunk 15 before its next scan. Use <code>tas resume --yes</code> for a standalone non-interactive recovery run.</p>
-        </div>
-        <div class="feat-item">
-          <h3>JSON output</h3>
-          <p><code>tas list --json</code> and <code>tas status --json</code> output machine-readable data. Pipe to jq, parse in scripts, feed into dashboards. First-class automation support.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Integrity verification</h3>
-          <p>Every download verifies the SHA-256 hash against the original. <code>tas verify</code> asks Telegram about every chunk, and <code>tas verify --deep</code> downloads and hashes every file, so a lost message or changed bytes do not go unnoticed.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Proof, not hope</h3>
-          <p>Every new chunk gets a SHA-256 fingerprint. <code>tas drill</code> reads a random sample back and says how sure that makes you that your files can still come out, and <code>tas recover</code> rebuilds the vault on a new computer from only a bot token and your password. Telegram can still remove data; TAS tells you what is true today.</p>
-        </div>
-        <div class="feat-item">
-          <h3>Self-diagnostics</h3>
-          <p><code>tas doctor</code> checks your Node.js version, config format, database health, disk space, FUSE availability, and encryption parameters. One command tells you if anything is wrong.</p>
+        <div class="actions">
+          <button type="button" class="btn flip">flip one bit</button>
+          <p class="verdict" aria-live="polite">Same bytes, same mark. Change anything and it changes too.</p>
         </div>
       </div>
-    </div>
-  </section>
+    </section>
 
+    <section id="start">
+      <h2>Four commands. That is the whole personality.</h2>
+      <ol class="steps">
+        <li>
+          <code>npm install -g <span class="nw">@nightowne/tas-cli</span></code>
+          <p>Grab it.</p>
+        </li>
+        <li>
+          <code>tas init</code>
+          <p>Get a bot token from <a href="https://t.me/BotFather">@BotFather</a>, choose a password and say hi to your bot. Write the password down. There is no "forgot password", only "forgot files".</p>
+        </li>
+        <li>
+          <code>tas push taxes.pdf</code>
+          <p>Locked on your computer, then sent. On the way up the name melts into static, because static is all Telegram gets.</p>
+          <div class="live" data-direction="seal" data-name="taxes.pdf" data-size="2411724" aria-hidden="true">taxes.pdf</div>
+        </li>
+        <li>
+          <code>tas pull taxes.pdf</code>
+          <p>Back, byte for byte. If one byte is off, you don't get a broken file under its name. No half a tax return.</p>
+          <div class="live" data-direction="open" data-name="taxes.pdf" data-size="2411724" aria-hidden="true">taxes.pdf</div>
+        </li>
+      </ol>
+    </section>
 
-  <!-- SECURITY -->
-  <section id="security">
-    <div class="w reveal">
-      <small>Security</small>
-      <h2>Not "we take security seriously." Actual implementation details.</h2>
-      <div class="prose">
-        <p>The encryption is real, auditable, and open source. Here's exactly what happens to your data.</p>
+    <section id="time">
+      <h2>Ctrl+Z, but for last Tuesday.</h2>
+      <p>Saved over the good version? Binned a folder at 2 a.m.? <span class="js-only">Drag the slider.</span></p>
+      <div class="time">
+        <input type="range" min="0" max="2" step="1" value="2" aria-label="Go back in time">
+        <div class="ticks"><button type="button">last tuesday</button><button type="button">yesterday</button><button type="button">now</button></div>
+        <p class="cmd"><span class="prompt" aria-hidden="true">$ </span><code>tas restore notes.md --at "last tuesday"</code></p>
+        <ul class="vault"></ul>
+        <p class="story">tas keeps the old versions, so last Tuesday is still there.</p>
       </div>
+      <p class="fine">tas keeps old versions of what changes in a mounted or synced folder, and of anything you delete. The files above are made up.</p>
+    </section>
 
-      <div class="sec-grid">
-        <div class="sec-item">
-          <div class="label">Cipher</div>
-          <div class="value">AES-256-GCM</div>
-          <div class="desc">Authenticated encryption. Any tampering is detected and rejected.</div>
+    <section id="more">
+      <h2>Also a folder, a robot and a paranoid friend.</h2>
+      <dl class="tricks">
+        <div>
+          <dt><code>tas mount ~/cloud</code></dt>
+          <dd>Everything you stored, as a normal folder. Your apps have no idea anything odd is going on. <a href="https://github.com/ixchio/tas/blob/main/docs/guide.md#install">Needs FUSE.</a></dd>
         </div>
-        <div class="sec-item">
-          <div class="label">Key derivation</div>
-          <div class="value">PBKDF2-SHA512 · 600,000 iterations</div>
-          <div class="desc">OWASP 2025 recommended minimum. Makes brute-force impractical.</div>
+        <div>
+          <dt><code>tas sync add ~/Documents</code></dt>
+          <dd>Add a folder, run <code>tas sync start</code>, and it stores every change while it runs.</dd>
         </div>
-        <div class="sec-item">
-          <div class="label">Salt</div>
-          <div class="value">32 bytes, cryptographically random</div>
-          <div class="desc">Unique per file. Precomputed tables are useless.</div>
+        <div>
+          <dt><code>tas drill</code></dt>
+          <dd>A fire drill for your files. It reads a random sample back and tells you the truth.</dd>
         </div>
-        <div class="sec-item">
-          <div class="label">IV / Nonce</div>
-          <div class="value">12 bytes, cryptographically random</div>
-          <div class="desc">Unique per file. Same plaintext produces different ciphertext.</div>
+        <div>
+          <dt><code>tas recover</code></dt>
+          <dd>New laptop, old one at the bottom of a lake: your bot token, a hello to the bot and your password bring the list back.</dd>
         </div>
-        <div class="sec-item">
-          <div class="label">Config protection</div>
-          <div class="value">Encrypted token + chmod 600</div>
-          <div class="desc">Bot token AES-256-GCM encrypted at rest. Config file restricted to owner-only access.</div>
+        <div>
+          <dt><code>tas share create taxes.pdf <span class="nw">--expire 1h</span></code></dt>
+          <dd>A download link that dies after one download, or in an hour. Your computer serves it, and only your computer can open it unless you say otherwise.</dd>
         </div>
-        <div class="sec-item">
-          <div class="label">Password hash</div>
-          <div class="value">Timing-safe PBKDF2 verification</div>
-          <div class="desc">Constant-time comparison prevents side-channel attacks. No plaintext or fast-hash storage.</div>
+        <div>
+          <dt><code>tas doctor</code></dt>
+          <dd>For when something smells off. It says what is wrong and what to do about it.</dd>
         </div>
-        <div class="sec-item">
-          <div class="label">Download integrity</div>
-          <div class="value">SHA-256 post-download</div>
-          <div class="desc">Every file hash-checked after decryption. Single bit flip = error.</div>
-        </div>
-        <div class="sec-item">
-          <div class="label">Share server</div>
-          <div class="value">Localhost-only, XSS-safe, RFC 6266</div>
-          <div class="desc">Binds to 127.0.0.1 by default. HTML-escaped filenames. Proper headers. No injection vectors.</div>
-        </div>
+      </dl>
+    </section>
+
+    <section id="drive">
+      <h2>Out of room? Plug in Google Drive.</h2>
+      <p>Telegram and your drives, used as one big vault. Everything is locked first, so Google gets the same static Telegram does.</p>
+      <ul class="pool" aria-label="Places tas can store files">
+        <li><span class="bin" aria-hidden="true"></span>Telegram</li>
+        <li><span class="bin" aria-hidden="true"></span>Google Drive</li>
+        <li><span class="bin" aria-hidden="true"></span>OneDrive</li>
+        <li><span class="bin" aria-hidden="true"></span>Dropbox</li>
+        <li><span class="bin" aria-hidden="true"></span>S3 bucket</li>
+        <li><span class="bin" aria-hidden="true"></span>A folder</li>
+      </ul>
+      <p class="pool-note">New files are spread over whatever you add. You still see one vault.</p>
+      <div class="paths">
+        <article>
+          <h3>If you are a genius</h3>
+          <pre><code>tas bot add-storage gdrive \
+    --login browser</code></pre>
+          <p>Then go count your gigabytes:</p>
+          <pre><code>tas bot space</code></pre>
+        </article>
+        <article>
+          <h3>If you are a normal human</h3>
+          <p>It just asked for a client ID and a secret and you said "a what?". Five minutes, once:</p>
+          <ol>
+            <li>Open Google's <a href="https://console.cloud.google.com/auth/overview/personal">Personal mode page</a>. Pick <b>Desktop app</b>, accept the terms, press <b>Continue</b>. Copy the ID and the secret. The secret is shown once, so don't blink.</li>
+            <li><a href="https://console.cloud.google.com/apis/enableflow;apiid=drive.googleapis.com">Turn on the Drive API</a> in that same project. Yes, you made an app for Drive and Drive still wants an invitation.</li>
+            <li>Run the command, paste both (the secret stays hidden), open the link it prints and say yes with the same Google account.</li>
+          </ol>
+        </article>
       </div>
-    </div>
-  </section>
+      <p class="relogin"><b>Google logged you out?</b> Rude, and fixable. Same storage, same files, fresh sign-in: <code>tas bot relogin gdrive <span class="nw">--login browser</span></code></p>
+      <p class="fine">A free Google account brings up to 15 GB, shared with Gmail and Photos. tas only sees the files it made. Google Drive has been used for real; OneDrive, Dropbox and buckets so far only against stand-ins. <a href="https://github.com/ixchio/tas/blob/main/docs/storage.md">Every storage, step by step.</a></p>
+    </section>
 
-
-  <!-- LANDSCAPE -->
-  <section id="others">
-    <div class="w reveal">
-      <small>Landscape</small>
-      <h2>Other tools exist. TAS isn't the only way to do this.</h2>
-      <div class="prose">
-        <p><a href="https://github.com/divyam234/teldrive">TeleDrive</a> gives you a web UI for Telegram storage. Various Python scripts on GitHub do basic upload/download. <a href="https://rclone.org/">rclone</a> can mount Telegram as a backend with some configuration. <a href="https://restic.net/">restic</a> and <a href="https://www.borgbackup.org/">BorgBackup</a> are serious backup tools that TAS borrows reliability patterns from.</p>
-        <p>TAS is different because it's a purpose-built CLI for Telegram-as-storage with end-to-end encryption, FUSE mount, folder sync, share links, resume, and integrity verification in one package. It handles Telegram's API quirks — the 50 MB chunk limit, rate limiting, 429 retries — so you don't have to.</p>
-        <p>Where TAS falls short: no web UI, no multi-user support, and the fundamental limitation that Telegram is a messaging platform that can delete your content. Google Drive and Dropbox have SLA-backed reliability. TAS doesn't. Be honest about your threat model.</p>
+    <section id="catch">
+      <h2>Who gets in?</h2>
+      <table>
+        <tbody>
+          <tr><th scope="row">Telegram, being nosy</th><td><b>No.</b> It gets static, as long as your password is long and your computer is clean.</td></tr>
+          <tr><th scope="row">Someone watching the traffic</th><td><b>Sees the outline.</b> Times, sizes, counts. Not names, not contents.</td></tr>
+          <tr><th scope="row">Someone who copies your config file</th><td><b>Has to guess.</b> The tokens in it are encrypted. Make the password long.</td></tr>
+          <tr><th scope="row">Someone who controls your computer</th><td><b>Yes.</b> No cipher helps against whoever is at your keyboard.</td></tr>
+          <tr><th scope="row">Your cat, on your keyboard</th><td><b>Out of scope.</b> AES-256 has no answer to paws.</td></tr>
+        </tbody>
+      </table>
+      <div class="catch">
+        <h3>The catch. Read it, seriously.</h3>
+        <p>Telegram is not a storage company. It can limit a bot or end your access at any time, and its <a href="https://telegram.org/tos/bot-developers">Bot Developer Terms</a> restrict using bots as cloud storage. So tas is not a backup: keep another copy of anything you cannot lose.</p>
+        <p>Encryption keeps your files private. It does not make this invisible, and it does not make it allowed. Don't use extra bots to dodge limits.</p>
       </div>
-    </div>
-  </section>
+    </section>
 
+    <section id="faq">
+      <h2>Things you will ask at 2 a.m.</h2>
+      <details>
+        <summary>I forgot my password.</summary>
+        <p>Then the files are gone. tas does not have it, Telegram does not have it, your mom does not have it. Write it down now. Yes, now.</p>
+      </details>
+      <details>
+        <summary>What if Telegram deletes my stuff?</summary>
+        <p>Then it is gone from there. Run <code>tas drill</code> now and then so you hear about it early, and keep a second copy of anything you love.</p>
+      </details>
+      <details>
+        <summary>Do my file names leak?</summary>
+        <p>No. Telegram gets <code>chunk-000000.tas</code> and the size of each piece. The list of your files stays on your computer, and the copy kept in the chat is encrypted. Files stored by tas 2.5 or older may still show their names.</p>
+      </details>
+      <details>
+        <summary>Can two computers share a vault?</summary>
+        <p>Not safely. Each one keeps its own list, and the last to save replaces the recovery point. Give the second computer its own bot.</p>
+      </details>
+      <details>
+        <summary>How big can a file be?</summary>
+        <p>Big. It travels in pieces of 19 MiB, because Telegram only hands 20 MB back to a bot.</p>
+      </details>
+    </section>
 
-  <!-- INSTALL -->
-  <section id="install" class="sec-alt">
-    <div class="w reveal">
-      <small>Install</small>
-      <h2>Two minutes. Zero cost.</h2>
-      <pre><span class="c"># Install</span>
-npm install -g @nightowne/tas-cli
+  </main>
 
-<span class="c"># Setup wizard — creates a Telegram bot, sets your password, links your account</span>
-tas init
-
-<span class="c"># Upload</span>
-tas push document.pdf
-
-<span class="c"># Download (decrypts + verifies hash)</span>
-tas pull document.pdf
-
-<span class="c"># Mount as a folder</span>
-tas mount ~/cloud
-
-<span class="c"># Sync a directory</span>
-tas sync add ~/Documents && tas sync start
-
-<span class="c"># Headless sync without exposing the password in the process list</span>
-tas sync start --password-file ~/.config/tas/password
-
-<span class="c"># Share with an expiring link</span>
-tas share create document.pdf --expire 1h
-
-<span class="c"># Automation mode</span>
-export TAS_PASSWORD="your-password"
-tas list --json | jq '.[].filename'</pre>
-    </div>
-  </section>
-
-
-  <!-- FAQ -->
-  <section id="faq">
-    <div class="w reveal">
-      <small>FAQ</small>
-      <h2>Straight answers.</h2>
-      <div class="faq">
-        <details>
-          <summary>Is this actually free?</summary>
-          <p>TAS is MIT-licensed and charges no service fee. Telegram does not promise TAS an unlimited quota, retention, durability, or continued account access. Do not use TAS as your only backup.</p>
-        </details>
-        <details>
-          <summary>Can Telegram read my files?</summary>
-          <p>File content is encrypted locally with AES-256-GCM. Telegram cannot read that plaintext without the password, but it still observes traffic metadata and controls the bot account and messages.</p>
-        </details>
-        <details>
-          <summary>What if I forget my password?</summary>
-          <p>TAS cannot decrypt the content or recovery manifest without the password. Store it securely and separately from <code>config.json</code>.</p>
-        </details>
-        <details>
-          <summary>How big can files be?</summary>
-          <p>TAS does not promise an unlimited file or vault size. It splits streams into 19 MiB payload chunks so hosted Bot API downloads remain possible; practical scale depends on local disk, SQLite, network time, Telegram limits, and provider retention.</p>
-        </details>
-        <details>
-          <summary>Can I recover older chunks above the hosted download limit?</summary>
-          <p>Run <code>tas doctor</code>. For legacy chunks, operate a local Telegram Bot API server and configure the owning bot with <code>tas bot endpoint http://127.0.0.1:8081 --bot primary</code>. The endpoint receives the bot token and file traffic, so it must be a server you administer.</p>
-        </details>
-        <details>
-          <summary>Does this violate Telegram's ToS?</summary>
-          <p>There is real policy risk. Telegram's current Bot Developer Terms restrict external cloud-storage use cases and rate-limit circumvention and permit termination. Multiple bots do not remove that risk. Use TAS at your own risk.</p>
-        </details>
-        <details>
-          <summary>Why not restic or rclone?</summary>
-          <p>Great tools — TAS borrows patterns from both. But TAS is purpose-built for Telegram: it handles the 50 MB limit, Bot API rate limiting, and provides Telegram-specific features like share links. If you want cloud-agnostic backup, use restic.</p>
-        </details>
-        <details>
-          <summary>Windows support?</summary>
-          <p>CLI operations work where Node.js and native dependencies are supported. FUSE needs Linux libfuse or current macFUSE with Xcode Command Line Tools. Run <code>tas doctor</code> and mount only after its real smoke test passes.</p>
-        </details>
-      </div>
-    </div>
-  </section>
-
-
-  <!-- CTA -->
-  <section style="text-align: center;">
-    <div class="w reveal">
-      <h2>Your files. Your encryption. Your storage.</h2>
-      <p style="margin: 0 auto 32px; max-width: 480px;">No corporation reading your documents. No monthly invoice. Just a CLI and a Telegram bot.</p>
-      <div class="hero-actions">
-        <a href="https://github.com/ixchio/tas" class="btn-p">Star on GitHub</a>
-        <a href="https://www.npmjs.com/package/@nightowne/tas-cli" class="btn-s">npm</a>
-      </div>
-    </div>
-  </section>
-
-
-  <!-- FOOTER -->
   <footer>
-    <div class="w">
-      <p>MIT License · Built by <a href="https://github.com/ixchio">ixchio</a></p>
-    </div>
+    <svg class="mark" viewBox="0 0 16 8" shape-rendering="crispEdges" aria-hidden="true"><path fill="#e968a1" d="M4 0h2v1h-2zM10 0h2v1h-2zM4 1h2v1h-2zM10 1h2v1h-2zM7 5h2v1h-2zM6 7h1v1h-1zM9 7h1v1h-1z"/><path fill="#a980f5" d="M6 0h4v1h-4zM2 1h2v1h-2zM6 1h4v1h-4zM12 1h2v1h-2zM1 2h1v1h-1zM7 2h2v1h-2zM14 2h1v1h-1zM0 3h5v1h-5zM6 3h4v1h-4zM11 3h5v1h-5zM3 4h2v1h-2zM6 4h1v1h-1zM9 4h1v1h-1zM11 4h2v1h-2zM2 5h1v1h-1zM4 5h3v1h-3zM9 5h3v1h-3zM13 5h1v1h-1zM4 6h1v1h-1zM7 6h2v1h-2zM11 6h1v1h-1zM4 7h2v1h-2zM7 7h2v1h-2zM10 7h2v1h-2z"/></svg>
+    <p>Made by <a href="https://github.com/ixchio">ixchio</a>. MIT licensed.<br>This page loads no trackers and nothing from other sites.</p>
+    <nav aria-label="Docs">
+      <a href="https://github.com/ixchio/tas">GitHub</a>
+      <a href="https://www.npmjs.com/package/@nightowne/tas-cli">npm</a>
+      <a href="https://github.com/ixchio/tas/blob/main/docs/guide.md">Guide</a>
+      <a href="https://github.com/ixchio/tas/blob/main/docs/storage.md">Storage</a>
+      <a href="https://github.com/ixchio/tas/blob/main/docs/recovery.md">Recovery</a>
+      <a href="https://github.com/ixchio/tas/blob/main/docs/security.md">Security</a>
+      <a href="https://github.com/ixchio/tas/blob/main/docs/commands.md">Commands</a>
+      <a href="https://github.com/ixchio/tas/blob/main/CHANGELOG.md">Changes</a>
+    </nav>
+    <p><button type="button" class="linkish show-telegram">See this page like Telegram does</button></p>
   </footer>
-
-  <script src="js/main.js"></script>
 </body>
 </html>
