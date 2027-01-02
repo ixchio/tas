@@ -16,6 +16,11 @@ All notable changes to TAS (Telegram as Storage) will be documented in this file
 
 Measured against a fake Bot API that gives each connection 1.4 MB/s up and 0.8 MB/s down, with 150 ms per request (the speeds of a real 45 MB test: 34 s up, 58 s down): the same 45 MB file went from 35 s to 18 s up and from 60 s to 26 s down. Against a fake server whose whole line is 1.4 MB/s up and 0.8 MB/s down, so one chunk already fills it, nothing changed (35 s and 60 s before, 35 s and 58 s after). Not measured against the real Telegram or Google, so the gain on a real line depends on whether one connection or the whole line is the limit.
 
+### Changed — a README of one page
+- **The README is one page** with one moving picture: your files on the left, what Telegram gets on the right. Everything else moved to `docs/` and was checked against the program: the guide, more storage, recovery, security, every command, and automation.
+- **The recording is new.** It shows a made-up vault and is 190 KB, where the old one was 8 MB.
+- **The GitHub Actions example was wrong.** It ran `tas init` every night, which starts an empty vault each time, so earlier nights dropped out of the recovery point. It now opens the vault with `tas recover` and adds to it.
+
 ## [3.7.4] - 2027-01-02
 
 ### Added — renew a drive sign-in in place

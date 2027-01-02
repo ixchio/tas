@@ -26,7 +26,7 @@ export async function collectApp({ provider, options = {}, env = {}, interactive
     };
 
     if (!clientId && asking) clientId = String(await askText(`${provider.label} client ID`, checkId)).trim();
-    if (!clientId) throw new Error(`${provider.label} needs --client-id: the id of an app you register with ${provider.label} (see the README, "Storage Beyond Telegram")`);
+    if (!clientId) throw new Error(`${provider.label} needs --client-id: the id of an app you register with ${provider.label} (steps: https://github.com/ixchio/tas/blob/main/docs/storage.md)`);
     const badId = checkId(clientId);
     if (badId !== true) throw new Error(badId);
 
