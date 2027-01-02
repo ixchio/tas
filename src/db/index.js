@@ -442,6 +442,20 @@ export class FileIndex {
     `).all();
   }
 
+  /**
+   * A few chunk ids (current files and kept versions) that live in one storage, so a fresh sign-in
+   * can be checked against something that is really stored there.
+   */
+  sampleChunksByBot(botId, limit = 3) {
+    return this.db.prepare(`
+      SELECT message_id, file_telegram_id FROM (
+        SELECT message_id, file_telegram_id FROM chunks WHERE COALESCE(bot_id, 'primary') = @bot
+        UNION
+        SELECT message_id, file_telegram_id FROM version_chunks WHERE COALESCE(bot_id, 'primary') = @bot
+      ) ORDER BY RANDOM() LIMIT @limit
+    `).all({ bot: botId, limit });
+  }
+
   countPendingChunksByBot(botId) {
     if (botId === 'primary') {
       return this.db.prepare(`

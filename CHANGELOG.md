@@ -2,6 +2,15 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.7.4] - 2027-01-02
+
+### Added — renew a drive sign-in in place
+- **`tas bot relogin [id]`** signs in again to a Google Drive, OneDrive or Dropbox storage and replaces its credentials under the same ID, so the chunks stored there are readable again. Before, adding the drive again made a second storage (`gdrive-2`) and left the old chunks tied to a sign-in that no longer worked. It reuses the stored app ID and secret, takes `--login`, `--redirect-port` and `--refresh-token` like `add-storage`, and `--new-app` (or `--client-id` and `--client-secret`) when the app itself was replaced.
+- **It refuses a sign-in that cannot see what is stored there.** It checks a few stored chunks with the new sign-in. Another Google account, or another app, signs in fine but finds an empty drive; tas says so and keeps the old credentials unless `--force` is given.
+- **A plain message when a sign-in has ended.** `invalid_grant` (revoked, unused for months, or the 7 days Google gives an app in Testing) now reads "The sign-in to Google Drive has ended. Run `tas bot relogin gdrive` ..." in pulls, drills, `verify` and `tas bot space`, and `invalid_client` (the app's ID or secret is no longer accepted) points to `--new-app`. Other failures are unchanged.
+- The Google sign-in note now says that a "Web application" client gives `redirect_uri_mismatch`, and the README says Google Drive has now been used on a real account.
+- **278 passing tests**, 7 of them new.
+
 ## [3.7.3] - 2027-01-02
 
 ### Changed — `tas bot add-storage` asks for the app ID and secret itself

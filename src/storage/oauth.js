@@ -48,7 +48,13 @@ export class TokenSource {
             scope: this.scope
         });
         if (!response.ok || !json.access_token) {
-            throw httpError(response.status, 'Signing in to the drive', json.error_description || json.error || text);
+            const error = httpError(response.status, 'Signing in to the drive', json.error_description || json.error || text);
+            // "invalid_grant": the person's approval has ended (revoked, unused for months, or the 7 days
+            // Google gives an app that is still in Testing). "invalid_client": the app's ID or secret is
+            // no longer accepted. Both are fixed by `tas bot relogin`, so they are marked for the caller.
+            if (json.error === 'invalid_grant') error.signInEnded = 'grant';
+            else if (json.error === 'invalid_client') error.signInEnded = 'app';
+            throw error;
         }
         this.accessToken = json.access_token;
         this.expiresAt = Date.now() + (Number(json.expires_in) || 3600) * 1000;
