@@ -2,6 +2,19 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.7.0] - 2027-01-02
+
+The stored format did not change. A Drive, Dropbox or OneDrive file is a chunk's place like a bucket object: an ID in the index.
+
+### Added — Google Drive, Dropbox and OneDrive in the pool
+- **`tas bot add-storage gdrive | onedrive | dropbox`** signs in once (Google and Microsoft show a code to type at a web page; Dropbox shows a link and asks for the code it gives) and keeps only a refresh token, encrypted with your password. You bring your own free app id with `--client-id` (and `--client-secret` for Google), so no shared app's limits can hurt you. `--refresh-token` skips the sign-in for scripts and headless machines.
+- **Narrowest access each service offers:** only files tas created (Google Drive `drive.file`), only the app's own folder (OneDrive, Dropbox). Chunks sit in a `tas-vault` folder on Drive. Everything in them is already encrypted.
+- **Routed like bots.** The pool spreads chunks over Telegram and every drive, and `tas mount` still shows one folder. Google Drive names its own files, and tas keeps that ID as the chunk's place.
+- **`tas bot space`** shows used and total room for each drive and adds up what the services state. Telegram has no published limit and is listed without one.
+- **258 passing tests**, 9 of them new, against a fake server that checks the token, the upload sessions, the 404 and 409 answers, the device flow and the code flow.
+
+Tested against fake servers, not the real services. Dropbox takes chunks up to 150 MB and OneDrive up to 250 MB here; use a smaller `--chunk-size` if you made chunks bigger.
+
 ## [3.6.0] - 2027-01-02
 
 The stored format did not change. A chunk's place is still a bot ID, a message ID and a file ID in the index, and storage other than Telegram uses the same three.
