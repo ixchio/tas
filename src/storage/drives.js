@@ -21,6 +21,8 @@ export const DRIVE_PROVIDERS = {
         apiBase: 'https://www.googleapis.com',
         // A "Desktop app" client accepts any port on a loopback address.
         loopback: { host: '127.0.0.1', extra: { access_type: 'offline', prompt: 'consent' } },
+        clientIdPattern: /\.apps\.googleusercontent\.com$/,
+        clientIdEnds: '.apps.googleusercontent.com',
         flow: 'device',
         needsSecret: true
     },

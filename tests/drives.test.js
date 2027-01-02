@@ -220,7 +220,7 @@ describe('The sign-in choices of tas bot add-storage', { timeout: 120_000 }, () 
             fs.rmSync(root, { recursive: true, force: true });
         }
     }
-    const common = drives => ['--client-id', 'my-app', '--client-secret', 'my-secret', '--token-url', `${drives.url}/token`,
+    const common = drives => ['--client-id', 'my-app.apps.googleusercontent.com', '--client-secret', 'my-secret', '--token-url', `${drives.url}/token`,
         '--device-url', `${drives.url}/device/code`, '--auth-url', `${drives.url}/authorize`];
 
     it('falls back to the browser when Google refuses the code sign-in for this kind of client', async () => {
@@ -272,7 +272,7 @@ describe('A vault across Telegram, Google Drive, Dropbox and OneDrive', { timeou
             const home = path.join(root, 'home');
             const tas = (...args) => new Promise(resolve => {
                 execFile(process.execPath, [CLI, ...args], {
-                    env: { ...process.env, TAS_DATA_DIR: home, TAS_PASSWORD: PASSWORD, NO_COLOR: '1', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1', TAS_CLIENT_ID: 'my-app', TAS_CLIENT_SECRET: 'my-secret' },
+                    env: { ...process.env, TAS_DATA_DIR: home, TAS_PASSWORD: PASSWORD, NO_COLOR: '1', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1', TAS_CLIENT_ID: 'my-app.apps.googleusercontent.com', TAS_CLIENT_SECRET: 'my-secret' },
                     maxBuffer: 50 * MIB
                 }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, output: stdout + stderr }));
             });
@@ -284,6 +284,10 @@ describe('A vault across Telegram, Google Drive, Dropbox and OneDrive', { timeou
             }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, output: stdout + stderr })));
             assert.notEqual(noId.code, 0);
             assert.match(noId.output, /needs --client-id/);
+
+            const slipped = await tas('bot', 'add-storage', 'gdrive', '--client-id', 'GOCSPX-not-an-id', '--client-secret', 'x', '--refresh-token', 'rt-ok');
+            assert.notEqual(slipped.code, 0);
+            assert.match(slipped.output, /does not look like a Google Drive client ID/);
 
             for (const [type, base] of [['gdrive', `${drives.url}/gdrive`], ['dropbox', `${drives.url}/dropbox`], ['onedrive', `${drives.url}/onedrive`]]) {
                 const added = await tas('bot', 'add-storage', type, '--refresh-token', 'rt-ok', '--api-base', base, '--token-url', `${drives.url}/token`);
