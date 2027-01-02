@@ -16,8 +16,11 @@ export const DRIVE_PROVIDERS = {
         label: 'Google Drive',
         scope: 'https://www.googleapis.com/auth/drive.file',
         deviceUrl: 'https://oauth2.googleapis.com/device/code',
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
         tokenUrl: 'https://oauth2.googleapis.com/token',
         apiBase: 'https://www.googleapis.com',
+        // A "Desktop app" client accepts any port on a loopback address.
+        loopback: { host: '127.0.0.1', extra: { access_type: 'offline', prompt: 'consent' } },
         flow: 'device',
         needsSecret: true
     },
@@ -25,8 +28,11 @@ export const DRIVE_PROVIDERS = {
         label: 'OneDrive',
         scope: 'Files.ReadWrite.AppFolder offline_access',
         deviceUrl: 'https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode',
+        authorizeUrl: 'https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize',
         tokenUrl: 'https://login.microsoftonline.com/consumers/oauth2/v2.0/token',
         apiBase: 'https://graph.microsoft.com/v1.0',
+        // Register http://localhost under "Mobile and desktop applications"; Microsoft ignores the port.
+        loopback: { host: 'localhost', extra: {} },
         flow: 'device',
         needsSecret: false
     },
@@ -36,6 +42,8 @@ export const DRIVE_PROVIDERS = {
         tokenUrl: 'https://api.dropboxapi.com/oauth2/token',
         apiBase: 'https://api.dropboxapi.com',
         contentBase: 'https://content.dropboxapi.com',
+        // Dropbox matches the redirect address exactly, port included, so the port is fixed.
+        loopback: { host: 'localhost', port: 53682, path: '/', extra: { token_access_type: 'offline' } },
         flow: 'code',
         needsSecret: false
     }

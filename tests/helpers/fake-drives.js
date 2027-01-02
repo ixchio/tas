@@ -8,14 +8,14 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 
-export async function startFakeDrives() {
+export async function startFakeDrives({ rejectDevice = false } = {}) {
     const files = { gdrive: new Map(), dropbox: new Map(), onedrive: new Map() };
     const sessions = new Map();
     const tokens = new Set();
     const log = [];
     let serial = 0;
     let deviceAsks = 0;
-    const pkce = { challenge: null };
+    const pkce = { challenge: null, redirect: null };
     const folders = new Map();
     let failNext = 0;
 
@@ -31,6 +31,9 @@ export async function startFakeDrives() {
         };
         log.push(`${req.method} ${url.pathname}`);
 
+        if (url.pathname === '/device/code' && rejectDevice) {
+            return send(401, { error: 'invalid_client', error_description: "Only clients of type 'TVs and Limited Input devices' can use the OAuth 2.0 flow for TV and Limited-Input Device Applications. Please create and use an appropriate client." });
+        }
         if (url.pathname === '/device/code') return send(200, { device_code: 'dev-1', user_code: 'ABCD-1234', verification_url: `${base}/activate`, interval: 1, expires_in: 60 });
         if (url.pathname === '/token') {
             const form = new URLSearchParams(body.toString());
@@ -48,11 +51,12 @@ export async function startFakeDrives() {
             if (grant === 'authorization_code') {
                 const challenge = crypto.createHash('sha256').update(form.get('code_verifier') || '').digest('base64url');
                 if (form.get('code') !== 'pasted-code' || challenge !== pkce.challenge) return send(400, { error: 'invalid_grant' });
+                if ((form.get('redirect_uri') || null) !== pkce.redirect) return send(400, { error: 'redirect_uri_mismatch' });
                 return send(200, { access_token: 'x', refresh_token: 'rt-ok', expires_in: 3600 });
             }
             return send(400, { error: 'unsupported_grant_type' });
         }
-        if (url.pathname === '/authorize') { pkce.challenge = url.searchParams.get('code_challenge'); return send(200, 'ok'); }
+        if (url.pathname === '/authorize') { pkce.challenge = url.searchParams.get('code_challenge'); pkce.redirect = url.searchParams.get('redirect_uri'); return send(200, 'ok'); }
 
         // Everything below needs a token that came from the refresh token.
         if (!tokens.has((req.headers.authorization || '').replace('Bearer ', '')) && !url.pathname.startsWith('/gdrive/upload-session/')) return send(401, 'no token');

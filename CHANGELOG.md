@@ -2,6 +2,17 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.7.2] - 2027-01-02
+
+### Added — Browser sign-in for Google Drive, OneDrive and Dropbox
+- **`--login browser`** prints a link. You sign in at the service's own page and it sends the browser back to tas on this computer (PKCE, a one-time code, listening on loopback only), so nothing is typed or pasted. `--login device` (a code typed at a web page) and `--login code` (Dropbox: paste the code) pick the other ways.
+- **Google now works with a "Desktop app" client too.** The code sign-in only accepts the "TVs and Limited Input devices" type. When Google refuses it before any code is shown, tas says why and switches to the browser by itself. Naming `--login device` keeps the error instead.
+- **Dropbox** matches the redirect address exactly, so its browser sign-in uses port 53682 (register `http://localhost:53682/`; `--redirect-port` changes it). **OneDrive** needs `http://localhost` registered under "Mobile and desktop applications"; Microsoft ignores the port. tas listens on IPv4 and IPv6 so `localhost` works either way.
+- A page opened by anything but this tas command (another `state`) is refused, a refusal says what the service told tas, and nobody answering ends the wait after 5 minutes.
+- **267 passing tests**, 8 of them new: the redirect is caught and PKCE checked, strangers and a taken port are handled, and the command-line choices run against the fake server for all three services.
+
+Tested against fake servers, not the real services. The app registration steps are in the README table.
+
 ## [3.7.1] - 2027-01-02
 
 Found on a real vault that had been set up again with a new chat in October.
