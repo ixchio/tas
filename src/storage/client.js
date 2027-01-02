@@ -14,6 +14,7 @@ import { S3Client } from './s3.js';
 import { FolderStore } from './folder.js';
 import { DRIVE_PROVIDERS, createDrive } from './drives.js';
 import { isRetryable } from '../telegram/network.js';
+import { Semaphore } from '../utils/parallel.js';
 
 export const STORAGE_TYPES = ['s3', 'folder', ...Object.keys(DRIVE_PROVIDERS)];
 
@@ -51,10 +52,12 @@ async function withRetry(operation, attempts = 4, baseDelayMs = 400) {
 }
 
 export class StorageClient {
-    constructor(bot) {
+    /** `maxParallelSends`: how many chunks may be on the way to this storage at once. */
+    constructor(bot, { maxParallelSends = 3 } = {}) {
         this.bot = bot;
         this.backend = createBackend(bot);
         this.customApiUrl = null;
+        this._sends = new Semaphore(maxParallelSends);
     }
 
     setChatId() { /* a storage has no chat */ }
@@ -83,10 +86,12 @@ export class StorageClient {
     keyFor(id) { return this.backend.nativeIds ? id : `chunks/${id}`; }
 
     async sendFile(filePath, caption = '', options = {}) {
-        const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
-        const stored = await this.guard(() => withRetry(() => this.backend.put(this.keyFor(id), filePath)));
-        const finalId = typeof stored === 'string' ? stored : id; // Google Drive names its own files
-        return { messageId: finalId, fileId: finalId, timestamp: Math.floor(Date.now() / 1000) };
+        return this._sends.run(async () => {
+            const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+            const stored = await this.guard(() => withRetry(() => this.backend.put(this.keyFor(id), filePath)));
+            const finalId = typeof stored === 'string' ? stored : id; // Google Drive names its own files
+            return { messageId: finalId, fileId: finalId, timestamp: Math.floor(Date.now() / 1000) };
+        });
     }
 
     async downloadFile(fileId) {

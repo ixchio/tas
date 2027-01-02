@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { Encryptor, hashFile } from './crypto/encryption.js';
 import { Compressor, looksIncompressible } from './utils/compression.js';
@@ -16,6 +17,7 @@ import { normalizeLogicalPath } from './utils/logical-path.js';
 import { backupRemoteManifest } from './manifest.js';
 import { getChunkReadabilityError } from './utils/chunk-readability.js';
 import { keepsHistory } from './utils/history.js';
+import { sendChunks } from './uploads/send-chunks.js';
 
 // The hosted Bot API can upload 50 MB but getFile downloads only up to 20 MB.
 // A 19 MiB encrypted payload plus the 64-byte TAS header is round-trip safe.
@@ -44,6 +46,7 @@ export async function processFile(filePath, options) {
         telegramPool,
         replaceExisting = false,
         updateManifest = true,
+        parallel = null,
         signal
     } = options;
 
@@ -196,48 +199,39 @@ export async function processFile(filePath, options) {
     onProgress?.('Connecting to Telegram...');
     let client = telegramPool;
     let uploadedBytes = 0;
+    let sentChunks = 0;
+    let peakAtOnce = 1;
+    const totalBytes = stagedChunks.reduce((sum, chunk) => sum + chunk.size, 0);
     try {
         if (!client) {
-            client = new TelegramPool(dataDir, config.bots);
+            client = new TelegramPool(dataDir, config.bots, { parallel });
             await client.initialize({ includeDisabled: false });
         }
-        for (const staged of stagedChunks) {
-            if (signal?.aborted) {
-                const abortError = new Error('Sync stopped');
-                abortError.name = 'AbortError';
-                throw abortError;
+        // Several chunks travel at once (a single connection is often slower than the line).
+        // Each one is written down as soon as it arrives, so a stop at any moment can be resumed.
+        ({ peak: peakAtOnce } = await sendChunks({
+            chunks: stagedChunks,
+            pool: client,
+            routingKey: hash,
+            caption: index => createChunkCaption(pendingId, index, totalChunks),
+            limitRate,
+            signal,
+            started: staged => onProgress?.(`Uploading chunk ${staged.index + 1}/${totalChunks}...`),
+            done({ chunk: staged, result, fingerprint }) {
+                db.markChunkUploaded(
+                    pendingId,
+                    staged.index,
+                    String(result.messageId),
+                    result.fileId,
+                    result.botId,
+                    fingerprint
+                );
+                uploadedBytes += staged.size;
+                sentChunks++;
+                onByteProgress?.({ uploaded: uploadedBytes, total: totalBytes, chunk: sentChunks, totalChunks });
+                fs.unlinkSync(staged.path);
             }
-            onProgress?.(`Uploading chunk ${staged.index + 1}/${totalChunks}...`);
-            const botId = client.selectBotId(hash, staged.index);
-            // What these exact bytes hash to. `tas drill` compares Telegram's copy with it later.
-            const fingerprint = await hashFile(staged.path, { signal });
-            const result = await client.sendFile(
-                staged.path,
-                createChunkCaption(pendingId, staged.index, totalChunks),
-                {
-                    ...(limitRate ? { limitRate } : {}),
-                    botId,
-                    routingKey: hash,
-                    chunkIndex: staged.index
-                }
-            );
-            db.markChunkUploaded(
-                pendingId,
-                staged.index,
-                String(result.messageId),
-                result.fileId,
-                result.botId,
-                fingerprint
-            );
-            uploadedBytes += staged.size;
-            onByteProgress?.({
-                uploaded: uploadedBytes,
-                total: stagedChunks.reduce((sum, chunk) => sum + chunk.size, 0),
-                chunk: staged.index + 1,
-                totalChunks
-            });
-            fs.unlinkSync(staged.path);
-        }
+        }));
     } catch (error) {
         db.close();
         throw new Error(`${error.message} (upload paused — run \`tas resume\` to continue)`);
@@ -306,7 +300,8 @@ export async function processFile(filePath, options) {
         chunks: totalChunks,
         compressed,
         manifestWarning,
-        supersededChunks
+        supersededChunks,
+        parallel: peakAtOnce
     };
 }
 
@@ -324,7 +319,7 @@ function rememberFingerprints(dataDir, fingerprints) {
  * Retrieve a file from Telegram
  */
 export async function retrieveFile(fileRecord, options) {
-    const { password, dataDir, outputPath, config, onProgress, onByteProgress, telegramPool } = options;
+    const { password, dataDir, outputPath, config, onProgress, onByteProgress, telegramPool, parallel = null } = options;
 
     onProgress?.('Connecting to Telegram...');
 
@@ -336,7 +331,7 @@ export async function retrieveFile(fileRecord, options) {
     db.close();
 
     // Connect to Telegram
-    const client = telegramPool || new TelegramPool(dataDir, config.bots);
+    const client = telegramPool || new TelegramPool(dataDir, config.bots, { parallel });
     const readError = getChunkReadabilityError(
         fileRecord.filename,
         chunks,
@@ -353,7 +348,7 @@ export async function retrieveFile(fileRecord, options) {
     // Every chunk that comes back is fingerprinted, but only remembered once
     // the whole file has matched its hash.
     const seen = [];
-    const { readable } = await createDownloadPipeline({
+    const { readable, peak } = await createDownloadPipeline({
         client,
         chunks,
         encryptor,
@@ -386,16 +381,25 @@ export async function retrieveFile(fileRecord, options) {
 
     onProgress?.('Decrypting, decompressing, and writing file...');
 
+    // The file is hashed as it is written, so a big file is not read a second time just to check it.
+    const hasher = crypto.createHash('sha256');
+    const hashing = new Transform({
+        transform(data, _encoding, callback) {
+            hasher.update(data);
+            callback(null, data);
+        }
+    });
+
     let finalStats;
     try {
-        await pipeline(readable, writeStream);
+        await pipeline(readable, hashing, writeStream);
 
         finalStats = fs.statSync(tempOutput);
 
         // Verify before replacing an existing destination. Failed downloads
         // must never destroy a known-good local copy.
         onProgress?.('Verifying file integrity...');
-        const downloadedHash = await hashFile(tempOutput);
+        const downloadedHash = hasher.digest('hex');
         if (fileRecord.hash && downloadedHash !== fileRecord.hash) {
             throw new Error(`Integrity check failed: expected hash ${fileRecord.hash.substring(0, 12)}..., got ${downloadedHash.substring(0, 12)}...`);
         }
@@ -416,6 +420,8 @@ export async function retrieveFile(fileRecord, options) {
     return {
         path: outputPath,
         size: finalStats.size,
-        verified: true
+        verified: true,
+        chunks: chunks.length,
+        parallel: peak()
     };
 }

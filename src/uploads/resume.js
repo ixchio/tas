@@ -5,11 +5,11 @@
 import fs from 'fs';
 import path from 'path';
 import { FileIndex } from '../db/index.js';
-import { hashFile } from '../crypto/encryption.js';
 import { TelegramPool } from '../telegram/pool.js';
 import { backupRemoteManifest } from '../manifest.js';
 import { keepsHistory } from '../utils/history.js';
 import { createChunkCaption } from '../index.js';
+import { sendChunks } from './send-chunks.js';
 
 function stagingRoot(dataDir) {
     return path.resolve(process.env.TAS_TMP_DIR || path.join(dataDir, 'tmp'));
@@ -104,32 +104,27 @@ export async function resumePendingUploads(options) {
                 let chunks = db.getPendingChunks(upload.id);
                 validatePendingChunks(upload, chunks);
 
-                for (const chunk of chunks) {
-                    if (chunk.uploaded) continue;
-
-                    onChunkStart?.(upload, chunk);
-                    // What these exact bytes hash to. `tas drill` compares Telegram's copy with it later.
-                    const fingerprint = await hashFile(chunk.chunk_path);
-                    const result = await pool.sendFile(
-                        chunk.chunk_path,
-                        createChunkCaption(upload.id, chunk.chunk_index, upload.total_chunks),
-                        {
-                            ...(limitRate ? { limitRate } : {}),
-                            botId: pool.selectBotId(upload.hash, chunk.chunk_index),
-                            routingKey: upload.hash,
-                            chunkIndex: chunk.chunk_index
-                        }
-                    );
-                    db.markChunkUploaded(
-                        upload.id,
-                        chunk.chunk_index,
-                        String(result.messageId),
-                        result.fileId,
-                        result.botId,
-                        fingerprint
-                    );
-                    try { fs.unlinkSync(chunk.chunk_path); } catch { }
-                }
+                await sendChunks({
+                    chunks: chunks
+                        .filter(chunk => !chunk.uploaded)
+                        .map(chunk => ({ index: chunk.chunk_index, path: chunk.chunk_path, size: chunk.size, row: chunk })),
+                    pool,
+                    routingKey: upload.hash,
+                    caption: index => createChunkCaption(upload.id, index, upload.total_chunks),
+                    limitRate,
+                    started: ({ row }) => onChunkStart?.(upload, row),
+                    done({ chunk, result, fingerprint }) {
+                        db.markChunkUploaded(
+                            upload.id,
+                            chunk.index,
+                            String(result.messageId),
+                            result.fileId,
+                            result.botId,
+                            fingerprint
+                        );
+                        try { fs.unlinkSync(chunk.path); } catch { }
+                    }
+                });
 
                 chunks = db.getPendingChunks(upload.id);
                 validatePendingChunks(upload, chunks);
