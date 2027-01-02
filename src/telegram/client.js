@@ -215,6 +215,66 @@ export class TelegramClient {
     }
 
     /**
+     * Ask Telegram for a file's download path. Fails with HTTP 400 when Telegram
+     * no longer has the file. Moves no file data, so checking many is cheap.
+     */
+    async getFileInfo(fileId) {
+        return withRetry(
+            () => this.bot.getFile(fileId),
+            `Check ${fileId.substring(0, 12)}...`,
+            { baseDelayMs: this.retryDelayMs }
+        );
+    }
+
+    /**
+     * Send a plain message into the storage chat. Silent by default, so a
+     * phone only buzzes when `silent` is false.
+     */
+    async sendText(text, { silent = true } = {}) {
+        if (!this.chatId) {
+            throw new Error('Chat ID not set. Run init first.');
+        }
+        const operation = async () => withRetry(async () => {
+            await this._rateLimit();
+            const message = await this.bot.sendMessage(this.chatId, text, { disable_notification: silent });
+            return { messageId: message.message_id };
+        }, 'Send message', { baseDelayMs: this.retryDelayMs });
+        const queued = this._sendQueue.then(operation, operation);
+        this._sendQueue = queued.catch(() => { });
+        return queued;
+    }
+
+    /**
+     * Pin a message in the storage chat. A private chat needs no admin rights.
+     * Telegram never notifies a private chat about a pin.
+     */
+    async pinMessage(messageId) {
+        return withRetry(
+            () => this.bot.pinChatMessage(this.chatId, messageId, { disable_notification: true }),
+            'Pin recovery point',
+            { baseDelayMs: this.retryDelayMs }
+        );
+    }
+
+    async unpinMessage(messageId) {
+        return withRetry(
+            () => this.bot.unpinChatMessage(this.chatId, { message_id: messageId }),
+            'Unpin recovery point',
+            { baseDelayMs: this.retryDelayMs }
+        );
+    }
+
+    /** The most recently pinned message of the storage chat, or null. */
+    async getPinnedMessage() {
+        const chat = await withRetry(
+            () => this.bot.getChat(this.chatId),
+            'Look up the pinned message',
+            { baseDelayMs: this.retryDelayMs }
+        );
+        return chat?.pinned_message || null;
+    }
+
+    /**
      * Delete a message (optional cleanup)
      */
     async deleteMessage(messageId) {

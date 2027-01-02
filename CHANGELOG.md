@@ -2,6 +2,31 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.4.0] - 2027-01-02
+
+Nothing about the stored format changed. TAS 3.3 lists, downloads, and verifies files that 3.4 uploaded, and rebuilds its index from a 3.4 recovery manifest.
+
+### Added — Recovery from a bot token and a password
+- **The newest recovery point is pinned in the chat** — each save pins the new manifest, unpins the old one, and deletes it. A bot cannot read a chat's history, but it can read the pinned message. The manifest also carries the vault's own details (its seal, name, and which bots and chats hold the chunks, never a token). Telegram leaves a small "pinned" line in the chat each time.
+- **`tas recover --token <bot token>`** — rebuilds a vault on an empty computer from only a bot token and the password, with no `config.json`. `--more-token` adds the other bots of a pool, `--chat` skips the "say hi to your bot" step, and `--force` replaces an existing vault while keeping the old files beside the new ones.
+- **A pool of bots keeps the recovery point with one bot** — it used to land in a randomly chosen bot's chat on every save. It now stays with the bot that held the last one, or else the primary. `tas recover` tries every token it is given.
+- **`tas status` and `tas doctor` say whether the recovery point is pinned.** A vault last saved by TAS 3.3 or older has nothing pinned until its next push or `tas index backup`.
+
+### Added — Proof that the files can come back
+- **Chunk fingerprints** — every new chunk gets a SHA-256 fingerprint when it is uploaded. It is kept in the index and in the recovery point. Downloads that pass their whole-file hash, and `tas verify --deep`, teach the fingerprints of chunks stored before 3.4.
+- **`tas drill`** — reads a random sample of chunks back (20 by default, `--chunks`, `--budget`) and compares each with its fingerprint. Draws are made without replacement inside a 30-day window, so drills add up to one random sample, and TAS says how sure that makes you, for example "95% sure that under 1.0% of the 87,000 fingerprinted chunks are damaged". A chunk that failed is read again at every drill until it matches.
+- **`tas drill --census`** asks Telegram whether it still knows every chunk, 8 at a time, without downloading anything. A "not found" answer is asked a second time before it counts.
+- **`tas drill --from-zero`** rebuilds the vault in a scratch folder from a bot token and the password alone, opens the smallest file through the rebuilt index, and checks its hash. It also tells you about files that are newer than the recovery point.
+- **`tas drill --notify`** sends your chat a short message when something is wrong (`--notify always` also says all clear). It carries counts only, never a file name. `--history` shows the ledger, `--json` prints machine output, and the exit code is 0 for clean, 1 for problems, 2 when the drill could not run.
+- **The home screen shows the proof** — the last drill and how much of the vault it vouches for.
+
+### Changed
+- **`tas verify` asks Telegram about 8 chunks at a time** instead of one by one, and remembers what it finds, so `tas doctor` and `tas drill` know about chunks Telegram has lost. In a vault of more than 300 files it lists only the files in trouble. `--deep` still downloads, decrypts, and hashes every file.
+- **Data that does not shrink skips gzip** — TAS looks at a few slices of a file of 256 KiB or more and stores it as it is when none of them compresses. Measured on a 4 core cloud machine, gzip ran at about 41 MB/s on random data and made it 0.03% larger, and the look takes about 3 ms a file. Formats such as `.jpg` and `.zip` were skipped before.
+
+### Tests
+- **237 passing tests**, 73 of them new: the sampling statistics against a brute-force check, fingerprints at upload, resume, and download, the drill's windows and ledger, recovery from a pinned message against a local fake Bot API, and a whole run through the command line (push, drill, wipe, recover, pull, damage, alert).
+
 ## [3.3.0] - 2027-01-01
 
 ### Added — Time travel

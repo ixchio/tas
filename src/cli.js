@@ -13,6 +13,18 @@ import { Compressor } from './utils/compression.js';
 import { FileIndex } from './db/index.js';
 import { processFile, retrieveFile } from './index.js';
 import { backupRemoteManifest, downloadRemoteManifest } from './manifest.js';
+import {
+    RecoveryError,
+    buildVaultConfig,
+    connectBot,
+    findRecoveryPointAmong,
+    openRecoveryPoint,
+    rehearseRecovery,
+    writeRecoveredVault
+} from './recover.js';
+import { DEFAULT_CHUNKS, proofStrip, proofSummary, runDrill } from './proof/drill.js';
+import { runCensus } from './proof/census.js';
+import { percent } from './proof/bound.js';
 import * as ui from './utils/ui.js';
 import { VERSION } from './utils/branding.js';
 import {
@@ -114,6 +126,25 @@ const storedAt = record => ui.when(fromIndexTime(record.since || record.created_
 /** Least width of the name column for rows that are printed one by one. */
 const nameWidth = names => Math.min(44, Math.max(0, ...names.map(name => ui.width(ui.clean(name)))));
 
+/** "500M" or "2G" as a number of bytes. */
+function parseSize(text) {
+    const match = /^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*$/i.exec(String(text));
+    if (!match) throw new Error(`"${text}" is not a size. Try 500M or 2G.`);
+    return Math.round(Number(match[1]) * 1024 ** ['', 'k', 'm', 'g', 't'].indexOf(match[2].toLowerCase()));
+}
+
+/** One short sentence about how well the vault has been proven, for the home screen. */
+function proofLine(summary, now = new Date()) {
+    if (!summary.drilled) return 'not checked yet: tas drill';
+    const when = ui.ago(new Date(summary.latest.started_at), now);
+    if (summary.standing > 0) return `drilled ${when}, ${ui.count(summary.standing, 'chunk')} in trouble: tas drill`;
+    if (summary.bound?.exact) return `drilled ${when}, every chunk read back`;
+    if (summary.bound && summary.counts.failed === 0) {
+        return `drilled ${when}, 95% sure under ${percent(summary.bound.fraction)} damaged`;
+    }
+    return `drilled ${when}`;
+}
+
 /** What plain `tas` shows: the vault, the newest files, and what to type next. */
 function showHome() {
     const config = loadConfig(DATA_DIR);
@@ -130,11 +161,12 @@ function showHome() {
     const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
     db.init();
     const files = db.listAll().sort((a, b) => fromIndexTime(b.since || b.created_at) - fromIndexTime(a.since || a.created_at));
+    const proof = files.length > 0 ? proofLine(proofSummary(db)) : '';
     db.close();
     ui.header(ui.crestId(config), [
         ui.strong(files.length > 0 ? `${ui.count(files.length, 'file')}, ${ui.bytes(bytesOf(files))}` : 'Empty vault'),
         `in @${getBotEntries(config)[0]?.username || 'your bot'} on Telegram`,
-        '',
+        proof ? ui.faint(proof) : '',
         ui.faint(`tas ${VERSION}`)
     ]);
     if (files.length > 0) {
@@ -536,7 +568,10 @@ indexCmd
         const config = resolveConfig(rawConfig, password);
         const pool = new TelegramPool(DATA_DIR, config.bots);
         const manifest = await backupRemoteManifest({ dataDir: DATA_DIR, password, config, telegramPool: pool });
-        ui.done(`Encrypted recovery manifest published (${manifest.files} files, ${manifest.chunks} chunks)`);
+        ui.done(`Encrypted recovery manifest published (${manifest.files} files, ${manifest.chunks} chunks)${manifest.pinned ? ', pinned in the chat' : ''}`);
+        if (!manifest.pinned) {
+            ui.warn('The chat would not pin it', 'A bot token and the password alone cannot find this recovery point, so keep a copy of config.json.');
+        }
     });
 
 indexCmd
@@ -649,6 +684,154 @@ indexCmd
             ui.done(`Removed ${zeroChunk.length} zero-chunk index record(s)`);
         }
         db.close();
+    });
+
+// ============== RECOVER COMMAND ==============
+program
+    .command('recover')
+    .description('Rebuild your vault on a new computer from only a bot token and the password')
+    .option('--token <token>', 'Bot token (or TAS_BOT_TOKEN)')
+    .option('--more-token <token>', 'Token of another bot the vault used (repeat for more)', (token, all) => [...all, token], [])
+    .option('--chat <chatId>', 'Telegram chat ID, if you would rather not message the bot')
+    .option('--api-url <url>', 'Trusted local Bot API server URL')
+    .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
+    .option('--force', 'Replace the vault in this data directory (the old config and index are kept beside it)')
+    .action(async (options) => {
+        const configPath = path.join(DATA_DIR, 'config.json');
+        const dbPath = path.join(DATA_DIR, 'index.db');
+        if (fs.existsSync(configPath) && !options.force) {
+            ui.fail(`A vault already exists in ${DATA_DIR}.`, 'To recover somewhere else, set TAS_DATA_DIR. To replace it, add --force: the old config and index stay beside the new ones.');
+            process.exit(1);
+        }
+
+        let live = null;
+        try {
+            const apiUrl = options.apiUrl ? normalizeBotApiUrl(options.apiUrl) : null;
+            ui.title('Recover a vault', 'from a bot token and the password');
+            let token = options.token || process.env.TAS_BOT_TOKEN;
+            if (token && !token.includes(':')) throw new Error('Invalid bot token (should contain :)');
+            if (!token) {
+                ui.step(1, 'Your bot', 'In Telegram, open @BotFather, send /mybots, pick your bot and choose API Token.');
+                token = (await askSecret('Bot token', validToken)).trim();
+            }
+            live = new ui.Live('Telegram').update('connecting');
+            const { client, info } = await connectBot({ token, apiUrl, chatId: options.chat ?? null, dataDir: DATA_DIR });
+            live.stop();
+            ui.done(`Connected to @${info.username}`);
+
+            let chatId = options.chat ?? null;
+            if (chatId === null) {
+                ui.step(2, 'Say hi to your bot', `Open t.me/${info.username} and send it any message, so tas can find your chat.`);
+                live = new ui.Live(`@${info.username}`).update('waiting for your message');
+                const user = await client.waitForChatId(120000);
+                live.stop();
+                chatId = user.chatId;
+                ui.done(`Linked to ${user.firstName}${user.username ? ` (@${user.username})` : ''}`);
+            }
+
+            // A pool saves the recovery point through one of its bots, so any token given may be the one.
+            const offered = [];
+            for (const more of options.moreToken) {
+                if (!more.includes(':')) throw new Error('Invalid bot token (should contain :)');
+                const other = await connectBot({ token: more, apiUrl, chatId, dataDir: DATA_DIR });
+                offered.push({ token: more, info: other.info, client: other.client, chatId, apiUrl });
+            }
+            const holders = [{ token, info, client, chatId, apiUrl }, ...offered];
+            live = new ui.Live('Recovery point').update('looking for the pinned message');
+            const found = await findRecoveryPointAmong(holders);
+            live.stop();
+            const point = found.point;
+            ui.done(`Found the recovery point pinned in ${offered.length > 0 ? `the chat of @${found.info.username}` : 'the chat'}`,
+                point.sentAt ? `saved ${ui.ago(new Date(point.sentAt))}` : '');
+
+            let password = options.password || process.env.TAS_PASSWORD || null;
+            const interactive = !password && process.stdin.isTTY;
+            let manifest = null;
+            for (let attempt = 0; !manifest; attempt++) {
+                if (!password) password = await askSecret('Password');
+                live = new ui.Live('Recovery point', { direction: 'open' }).update('downloading and opening');
+                try {
+                    manifest = await openRecoveryPoint({ client: found.client, point, password });
+                    live.stop();
+                } catch (error) {
+                    live.stop();
+                    if (error.code !== 'bad-password' || !interactive || attempt >= 2) throw error;
+                    ui.warn(error.message);
+                    password = null;
+                }
+            }
+            ui.done(`Opened it: ${ui.count(manifest.files.length, 'file')}, ${ui.count(manifest.chunks.length, 'chunk')}`);
+
+            // Other bots the vault used: their files can only be read with their own tokens.
+            const known = manifest.vault?.bots || [];
+            const extraBots = holders.filter(other => other.token !== found.token)
+                .map(other => ({
+                    token: other.token,
+                    info: other.info,
+                    apiUrl: known.find(meta => meta.username === other.info.username)?.customApiUrl || null
+                }));
+            for (const meta of known.filter(bot => bot.username && bot.username !== found.info.username)) {
+                if (extraBots.some(extra => extra.info.username === meta.username)) continue;
+                if (!process.stdin.isTTY || options.token) continue;
+                const typed = (await askSecret(`Token of @${meta.username}, which also held chunks (Enter to skip)`)).trim();
+                if (!typed) continue;
+                try {
+                    const other = await connectBot({ token: typed, apiUrl: meta.customApiUrl || null, dataDir: DATA_DIR });
+                    extraBots.push({ token: typed, info: other.info, apiUrl: meta.customApiUrl || null });
+                } catch (error) {
+                    ui.warn(`That token did not work: ${error.message}`);
+                }
+            }
+
+            const { config, missingBots } = buildVaultConfig({
+                manifest, password, point,
+                primary: { token: found.token, info: found.info, chatId, apiUrl: found.apiUrl },
+                extraBots
+            });
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            for (const file of [configPath, dbPath]) {
+                if (!fs.existsSync(file)) continue;
+                if (file === dbPath) {
+                    const old = new FileIndex(dbPath);
+                    old.init();
+                    old.db.pragma('wal_checkpoint(TRUNCATE)');
+                    old.close();
+                }
+                fs.copyFileSync(file, `${file}.backup-${stamp}`);
+                fs.chmodSync(`${file}.backup-${stamp}`, 0o600);
+                ui.note(`Kept the old ${path.basename(file)} as ${path.basename(file)}.backup-${stamp}`);
+            }
+            for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dbPath}${suffix}`, { force: true });
+            fs.rmSync(dbPath, { force: true });
+            writeRecoveredVault({ dataDir: DATA_DIR, config, manifest });
+
+            ui.print();
+            ui.done(`Your vault is back in ${DATA_DIR}`);
+            ui.facts([
+                ['files', ui.count(manifest.files.length, 'file')],
+                ['chunks', `${ui.count(manifest.chunks.length, 'chunk')}, ${ui.count((manifest.fingerprints || []).length, 'fingerprint')}`],
+                ['saved', ui.when(new Date(manifest.createdAt))]
+            ]);
+            for (const meta of missingBots) {
+                ui.warn(
+                    `Bot "${meta.id}"${meta.username ? ` (@${meta.username})` : ''} also held chunks, and no token was given for it`,
+                    'Their files cannot be read until it is added back with `tas bot add`.'
+                );
+            }
+            const partial = (manifest.versionsLeftOut || 0) > 0;
+            if (partial) ui.note('Some old versions did not fit in the recovery point, so they are not in this vault.');
+            ui.print();
+            ui.commands([
+                ['tas', 'look at your files'],
+                ['tas pull <file>', 'take one out'],
+                ['tas drill', 'read a sample back from Telegram']
+            ]);
+            ui.print();
+        } catch (error) {
+            live?.stop();
+            ui.fail(error instanceof RecoveryError ? error.message : `Recovery failed: ${error.message}`);
+            process.exit(1);
+        }
     });
 
 // ============== PUSH COMMAND ==============
@@ -1185,6 +1368,16 @@ program
                 botCount: bots.length,
                 enabledBots: bots.filter(bot => bot.enabled !== false).length,
                 remoteManifest: config.remoteManifest || null,
+                proof: (() => {
+                    const summary = proofSummary(db);
+                    return summary.drilled ? {
+                        lastDrill: summary.latest.started_at,
+                        chunksInTrouble: summary.standing,
+                        fingerprinted: summary.counts.fingerprinted,
+                        chunks: summary.counts.total,
+                        damagedAtMostFraction: summary.bound?.fraction ?? null
+                    } : null;
+                })(),
                 fileCount: files.length,
                 totalSize,
                 storedSize,
@@ -1208,8 +1401,9 @@ program
             ['bots', `${enabledBots} of ${bots.length} enabled`],
             ['history', `${history.enabled ? 'on' : 'off'}, ${ui.count(history.versions, 'old version')}, ${ui.bytes(history.bytes)} extra`],
             ['recovery', config.remoteManifest
-                ? `manifest from ${ui.when(new Date(config.remoteManifest.createdAt))}`
+                ? `manifest from ${ui.when(new Date(config.remoteManifest.createdAt))}${config.remoteManifest.pinned ? ', pinned in the chat' : ', not pinned'}`
                 : 'no manifest yet, the next upload publishes one'],
+            ['proof', proofLine(proofSummary(db))],
             ['folder', DATA_DIR]
         ]);
         ui.print();
@@ -1887,43 +2081,64 @@ program
             }
 
             const client = new TelegramPool(DATA_DIR, config.bots);
+            const entries = files.map(file => ({ file, chunks: db.getChunks(file.id) }));
+            const allChunks = entries.flatMap(entry => entry.chunks);
 
             ui.title(`Checking ${ui.count(files.length, 'file')}`, options.deep ? 'downloading and opening every one' : 'asking Telegram for every chunk');
             const names = nameWidth(files.map(file => file.filename));
+
+            // One pass over every chunk, several at a time, instead of one call after another.
+            let live = new ui.Live('Telegram', { direction: 'open' }).update('asking about every chunk');
+            const census = await runCensus({
+                pool: client,
+                chunks: allChunks,
+                concurrency: 8,
+                onProgress: ({ done, total }) => live.update(`${done.toLocaleString('en-US')} of ${ui.count(total, 'chunk')}`)
+            });
+            live.stop();
+
+            // What Telegram just said also goes into the drill's ledger.
+            const at = new Date().toISOString();
+            db.registerChunks(at);
+            db.db.transaction(() => {
+                allChunks.forEach((chunk, index) => {
+                    const state = census.states[index];
+                    if (state === 'alive' || state === 'missing') db.markChunkSeen(chunk.bot_id || 'primary', chunk.message_id, at, state === 'alive');
+                });
+            })();
 
             let valid = 0;
             let missing = 0;
             let errors = [];
             const verifyDir = options.deep ? fs.mkdtempSync(path.join(os.tmpdir(), 'tas-verify-')) : null;
+            // A big vault would print thousands of lines: then only the files in trouble get one.
+            const terse = files.length > 300 && !options.deep;
+            let position = 0;
 
-            for (const file of files) {
-                const live = new ui.Live(file.filename, { direction: 'open' }).update('checking');
-                const chunks = db.getChunks(file.id);
+            for (const { file, chunks } of entries) {
+                const states = chunks.map(() => census.states[position++]);
                 let fileValid = true;
 
-                for (const chunk of chunks) {
-                    try {
-                        // Try to get file info from Telegram
-                        if (!chunk.file_telegram_id) {
-                            fileValid = false;
-                            errors.push({ file: file.filename, error: 'Missing Telegram file ID' });
-                            break;
-                        }
-
-                        // Check if file is accessible (will throw if deleted)
-                        await client.getFile(chunk.file_telegram_id, chunk.bot_id || null);
-                    } catch (err) {
-                        fileValid = false;
-                        errors.push({
-                            file: file.filename,
-                            chunk: chunk.chunk_index,
-                            error: err.message.includes('file') ? 'File deleted from Telegram' : err.message
-                        });
-                        break;
-                    }
+                if (chunks.length !== file.chunks) {
+                    fileValid = false;
+                    errors.push({ file: file.filename, error: `The index has ${chunks.length} of ${file.chunks} chunks` });
+                } else if (chunks.some(chunk => !chunk.file_telegram_id)) {
+                    fileValid = false;
+                    errors.push({ file: file.filename, error: 'Missing Telegram file ID' });
+                } else if (states.includes('missing')) {
+                    fileValid = false;
+                    errors.push({
+                        file: file.filename,
+                        chunk: chunks[states.indexOf('missing')].chunk_index,
+                        error: 'File deleted from Telegram'
+                    });
+                } else if (states.includes('unreachable')) {
+                    fileValid = false;
+                    errors.push({ file: file.filename, error: 'Could not ask Telegram (connection problem), run it again' });
                 }
 
                 if (fileValid && options.deep) {
+                    live = new ui.Live(file.filename, { direction: 'open' }).update('checking');
                     try {
                         const verifyPath = path.join(verifyDir, String(file.id));
                         await retrieveFile(file, {
@@ -1939,10 +2154,12 @@ program
                         fileValid = false;
                         errors.push({ file: file.filename, error: `Deep verification failed: ${error.message}` });
                     }
+                    live.stop();
                 }
 
-                live.stop();
-                ui.files([file], () => [fileValid ? 'ok' : 'damaged or missing'], { names, alert: !fileValid });
+                if (!terse || !fileValid) {
+                    ui.files([file], () => [fileValid ? 'ok' : 'damaged or missing'], { names, alert: !fileValid });
+                }
                 if (fileValid) valid++;
                 else missing++;
             }
@@ -1956,7 +2173,9 @@ program
                 for (const err of errors) ui.note(`  ${err.file}: ${err.error}`);
                 ui.note('If you still have them, store them again with `tas push <file>`.');
             } else {
-                ui.done(`All ${ui.count(valid, 'file')} ${options.deep ? 'came back intact' : 'are still on Telegram'}`);
+                ui.done(valid === 1
+                    ? `The file ${options.deep ? 'came back intact' : 'is still on Telegram'}`
+                    : `All ${ui.count(valid, 'file')} ${options.deep ? 'came back intact' : 'are still on Telegram'}`);
             }
 
             ui.print();
@@ -1966,6 +2185,215 @@ program
             ui.stopLive();
             ui.fail(`Verification failed: ${err.message}`);
             process.exit(1);
+        }
+    });
+
+// ============== DRILL COMMAND ==============
+/** The drill's result as a screen. */
+function showDrill(result, { chunks }) {
+    const { biopsy, census, zero, proof } = result;
+    ui.title('Vault drill', `${ui.count(result.coverage.total, 'chunk')} in the vault`);
+    const rows = [];
+    if (biopsy) {
+        const parts = [];
+        if (biopsy.asked === 0 && biopsy.rechecked === 0) {
+            parts.push(proof.population === 0
+                ? 'nothing to read: no chunk has a fingerprint yet'
+                : 'every fingerprinted chunk has already been read back in this window');
+        } else {
+            parts.push(`${biopsy.verified} matched their fingerprint`);
+            if (biopsy.learned) parts.push(`${ui.count(biopsy.learned, 'new fingerprint')} learned`);
+            if (biopsy.failed) parts.push(`${biopsy.failed} changed`);
+            if (biopsy.gone) parts.push(`${biopsy.gone} gone`);
+            if (biopsy.unreadable) parts.push(`${biopsy.unreadable} could not be read`);
+            if (biopsy.rechecked) parts.push(`${biopsy.repaired} of ${biopsy.rechecked} earlier problems fine now`);
+        }
+        rows.push(['biopsy', parts.join(', ')]);
+        if (biopsy.bytes > 0) rows.push(['', ui.faint(`${ui.bytes(biopsy.bytes)} read in ${result.seconds < 10 ? result.seconds.toFixed(1) : Math.round(result.seconds)}s`)]);
+    }
+    if (census) {
+        rows.push(['census', census.missing > 0
+            ? `${ui.count(census.missing, 'chunk')} of ${census.checked.toLocaleString('en-US')} no longer on Telegram`
+            : `Telegram still knows all ${census.checked.toLocaleString('en-US')} chunks${census.unreachable ? `, ${census.unreachable} could not be asked` : ''}`]);
+    }
+    if (zero) {
+        if (zero.error) rows.push(['from zero', `failed: ${zero.error}`]);
+        else {
+            rows.push(['from zero', `rebuilt in a scratch folder from the token and password alone: ${ui.count(zero.files, 'file')}`
+                + (!zero.opened ? ''
+                    : zero.opened.partial
+                        ? `, read the first ${ui.bytes(zero.opened.bytes)} of ${ui.clean(zero.opened.filename)} (${ui.bytes(zero.opened.size)}, too big to open whole)${zero.opened.fingerprinted ? ' and it matched its fingerprint' : ''}`
+                        : `, opened ${ui.clean(zero.opened.filename)} (${ui.bytes(zero.opened.size)}) and its hash matched`)]);
+            rows.push(['', ui.faint(`recovery point saved ${ui.ago(new Date(zero.createdAt))}`)]);
+        }
+    }
+    if (rows.length > 0) ui.facts(rows);
+
+    ui.print();
+    const bound = proof.bound;
+    if (!bound) {
+        ui.say('No proof yet: nothing has been drawn from a fingerprinted chunk in this window.');
+        ui.note('New uploads are fingerprinted as they go. Older chunks get theirs the first time a drill or a download reads them, and count from the next window.');
+    } else if (bound.exact) {
+        const all = proof.population === 1 ? 'The only fingerprinted chunk was'
+            : proof.population === 2 ? 'Both fingerprinted chunks were'
+            : `Every one of the ${ui.count(proof.population, 'fingerprinted chunk')} was`;
+        ui.say(`${all} read back this window${proof.failed ? `, ${proof.failed} did not match` : ' and matched'}.`);
+    } else {
+        ui.say(`${proof.failed === 0 ? '95% sure that under' : '95% sure that at most'} ${percent(bound.fraction)} of the ${ui.count(proof.population, 'fingerprinted chunk')} are damaged.`);
+        ui.note(`${ui.count(proof.probed, 'chunk')} drawn since ${ui.when(new Date(result.windowStart))}, ${proof.failed === 0 ? 'none failed' : `${proof.failed} failed`}. More drills tighten it.`);
+    }
+    if (result.coverage.fingerprinted < result.coverage.total) {
+        ui.note(`${result.coverage.fingerprinted.toLocaleString('en-US')} of ${result.coverage.total.toLocaleString('en-US')} chunks have a fingerprint so far. \`tas verify --deep\` adds the rest for certain, a drill adds a few each time.`);
+    }
+    if (zero && !zero.error && zero.notInRecovery.length > 0) {
+        ui.warn(`${ui.count(zero.notInRecovery.length, 'file')} added since the recovery point was saved`, 'Run `tas index backup` to save a new one.');
+    }
+
+    ui.print();
+    if (result.problems > 0) {
+        const headline = [];
+        if (result.problemChunks.length > 0) headline.push(`${ui.count(result.problemChunks.length, 'chunk')} in trouble`);
+        if (zero?.error) headline.push('the recovery point could not be rebuilt');
+        ui.warn(headline.join(', '),
+            result.files.length > 0 ? `In: ${result.files.slice(0, 10).map(ui.clean).join(', ')}${result.files.length > 10 ? `, and ${result.files.length - 10} more` : ''}. If you still have them, store them again with \`tas push <file>\`.` : '');
+    } else if (chunks !== 0 || census || zero) {
+        ui.done('Nothing wrong found');
+    }
+    ui.print();
+}
+
+program
+    .command('drill')
+    .description('Read a sample of your vault back from Telegram and say how sure that makes us')
+    .option('-p, --password <password>', 'Encryption password')
+    .option('--chunks <n>', `Chunks to read back, about 19 MiB each (default ${DEFAULT_CHUNKS}, 0 skips the reading)`)
+    .option('--budget <size>', 'Stop reading at about this much, for example 500M')
+    .option('--census', 'Also ask Telegram about every chunk. Nothing is downloaded')
+    .option('--from-zero', 'Also rebuild the vault from a bot token and the password alone, and open a file')
+    .option('--notify [when]', 'Tell the storage chat: "problems" (default) or "always". Counts only, never names')
+    .option('--history', 'Show earlier drills instead of running one')
+    .option('--json', 'Print the result as JSON. Exit code 0 is clean, 1 problems, 2 could not run')
+    .action(async (options) => {
+        const json = Boolean(options.json);
+        const fail = message => {
+            if (json) console.log(JSON.stringify({ ok: false, error: message }));
+            else ui.fail(message);
+            process.exit(2);
+        };
+        const rawConfig = loadConfig(DATA_DIR);
+        if (!rawConfig) fail('TAS is not set up yet. Run `tas init` first.');
+
+        if (options.history) {
+            const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+            db.init();
+            const audits = db.listAudits({ limit: 200 });
+            const summary = proofSummary(db);
+            db.close();
+            if (json) {
+                console.log(JSON.stringify({ ok: true, audits, summary }, null, 2));
+                return;
+            }
+            ui.title('Earlier drills', summary.drilled ? proofLine(summary) : 'none yet');
+            if (audits.length === 0) {
+                ui.say('No drill has run yet. `tas drill` reads a sample back from Telegram.');
+                ui.print();
+                return;
+            }
+            ui.print(`  ${ui.strip(proofStrip(audits))}  ${ui.faint('last 30 days')}`);
+            ui.print();
+            ui.table(audits.slice(0, 15).map(audit => [
+                ui.when(new Date(audit.started_at)),
+                `${audit.checked} read`,
+                audit.problems > 0 ? `${audit.problems} in trouble` : 'clean',
+                audit.bytes > 0 ? ui.bytes(audit.bytes) : '',
+                (audit.detail?.parts || []).join(' + ')
+            ]));
+            ui.print();
+            return;
+        }
+
+        let chunks;
+        let budget = null;
+        try {
+            chunks = options.chunks === undefined ? DEFAULT_CHUNKS : Number(options.chunks);
+            if (!Number.isInteger(chunks) || chunks < 0) throw new Error('--chunks must be a whole number, 0 or more');
+            if (options.budget) budget = parseSize(options.budget);
+            if (options.notify !== undefined && options.notify !== true && !['problems', 'always'].includes(options.notify)) {
+                throw new Error('--notify takes "problems" or "always"');
+            }
+        } catch (error) {
+            fail(error.message);
+        }
+
+        const password = await getAndVerifyPassword(options.password, DATA_DIR);
+        const config = resolveConfig(rawConfig, password);
+        if (!json) warnIfMultiBot(config);
+
+        let live = null;
+        try {
+            const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
+            db.init();
+            const files = db.listAll();
+            if (files.length === 0) {
+                db.close();
+                if (json) console.log(JSON.stringify({ ok: true, empty: true }));
+                else ui.say('Nothing stored yet.');
+                return;
+            }
+
+            const pool = new TelegramPool(DATA_DIR, config.bots);
+            if (!json) live = new ui.Live('Vault drill', { direction: 'open' }).update('starting');
+            const phase = { biopsy: 'reading chunks back', census: 'asking Telegram', zero: 'rebuilding from nothing' };
+            const result = await runDrill({
+                db,
+                pool,
+                chunks,
+                bytes: budget,
+                census: Boolean(options.census),
+                fromZero: options.fromZero
+                    ? () => rehearseRecovery({ config, password, localFiles: files, onStep: step => live?.update(step) })
+                    : null,
+                onProgress: progress => live?.update(progress.total
+                    ? `${phase[progress.phase]}: ${progress.done.toLocaleString('en-US')} of ${progress.total.toLocaleString('en-US')}`
+                    : phase[progress.phase])
+            });
+            live?.stop();
+
+            let notified = null;
+            const when = options.notify === true ? 'problems' : options.notify;
+            if (when && (result.problems > 0 || when === 'always')) {
+                // Telegram sees this message, so it carries counts and never a name.
+                const text = result.problems > 0
+                    ? `tas drill found a problem: ${ui.count(result.problemChunks.length, 'chunk')} gone or changed` +
+                      `${result.zero?.error ? ', and the recovery point could not be opened' : ''}. Run tas drill on your computer for details.`
+                    : `tas drill: all clear. ${ui.count(result.biopsy?.verified || 0, 'chunk')} read back` +
+                      `${result.proof.bound && !result.proof.bound.exact ? `, 95% sure under ${percent(result.proof.bound.fraction)} damaged` : ''}.`;
+                try {
+                    await pool.sendText(text, config.remoteManifest?.botId || null, { silent: result.problems === 0 });
+                    notified = true;
+                } catch (error) {
+                    notified = false;
+                    if (!json) ui.warn('Could not send the message to the chat', error.message);
+                }
+            }
+
+            const audits = db.listAudits({ limit: 200 });
+            db.close();
+            if (json) {
+                console.log(JSON.stringify({ ok: result.problems === 0, notified, ...result }, null, 2));
+            } else {
+                showDrill(result, { chunks });
+                ui.print(`  ${ui.strip(proofStrip(audits))}  ${ui.faint('last 30 days')}`);
+                ui.print();
+            }
+            process.exitCode = result.problems > 0 ? 1 : 0;
+        } catch (error) {
+            live?.stop();
+            ui.stopLive();
+            if (json) console.log(JSON.stringify({ ok: false, error: error.message }));
+            else ui.fail(`The drill could not run: ${error.message}`);
+            process.exit(2);
         }
     });
 
@@ -2380,6 +2808,26 @@ program
                         `${owner.count} stored chunk(s) belong to bot "${owner.bot_id}", which is not configured`,
                         `Their files cannot be read. Add the same Telegram bot back with \`tas bot add --name ${owner.bot_id}\`.`
                     );
+                }
+                const pointer = loadConfig(DATA_DIR)?.remoteManifest;
+                if (!pointer) {
+                    warn('No recovery point published yet', 'The next upload publishes one, or run `tas index backup`.');
+                } else if (pointer.pinned) {
+                    ok(`Recovery point pinned in the chat, saved ${ui.ago(new Date(pointer.createdAt))}`);
+                } else {
+                    warn(
+                        'Recovery point is not pinned in the chat',
+                        'On a new computer a bot token and the password could not find it. Run `tas index backup` to pin one. ' +
+                        'Some chats refuse pins: then keep a copy of config.json.'
+                    );
+                }
+                const proof = proofSummary(db);
+                if (!proof.drilled) {
+                    warn('The vault has never been drilled', 'Run `tas drill` to read a sample back from Telegram and see how sure that makes us.');
+                } else if (proof.standing > 0) {
+                    fail(`${ui.count(proof.standing, 'chunk')} known to be damaged or gone`, 'Run `tas drill` for the files that are affected.');
+                } else {
+                    ok(`Last drill ${ui.ago(new Date(proof.latest.started_at))}, nothing wrong found`);
                 }
                 const leftOut = loadConfig(DATA_DIR)?.remoteManifest?.versionsLeftOut || 0;
                 if (leftOut > 0) {

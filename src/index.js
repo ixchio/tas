@@ -3,11 +3,12 @@
  * Orchestrates the upload/download pipeline
  */
 
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { Encryptor, hashFile } from './crypto/encryption.js';
-import { Compressor } from './utils/compression.js';
+import { Compressor, looksIncompressible } from './utils/compression.js';
 import { createHeader, HEADER_SIZE, MAX_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool } from './telegram/pool.js';
 import { FileIndex } from './db/index.js';
@@ -82,7 +83,9 @@ export async function processFile(filePath, options) {
 
     // Prepare processing components
     const compressor = new Compressor();
-    const { stream: compressStream, compressed } = compressor.getCompressStream(filename);
+    // Formats nobody listed can still be data that does not shrink.
+    const incompressible = !compressor.shouldSkip(filename) && await looksIncompressible(filePath, originalSize);
+    const { stream: compressStream, compressed } = compressor.getCompressStream(filename, { incompressible });
     const flags = compressed ? 1 : 0;
 
     const encryptor = new Encryptor(password);
@@ -198,6 +201,8 @@ export async function processFile(filePath, options) {
             }
             onProgress?.(`Uploading chunk ${staged.index + 1}/${totalChunks}...`);
             const botId = client.selectBotId(hash, staged.index);
+            // What these exact bytes hash to. `tas drill` compares Telegram's copy with it later.
+            const fingerprint = await hashFile(staged.path, { signal });
             const result = await client.sendFile(
                 staged.path,
                 createChunkCaption(pendingId, staged.index, totalChunks),
@@ -213,7 +218,8 @@ export async function processFile(filePath, options) {
                 staged.index,
                 String(result.messageId),
                 result.fileId,
-                result.botId
+                result.botId,
+                fingerprint
             );
             uploadedBytes += staged.size;
             onByteProgress?.({
@@ -243,6 +249,15 @@ export async function processFile(filePath, options) {
                     chunk.file_telegram_id,
                     chunk.bot_id || null
                 );
+                if (chunk.sha256) {
+                    db.recordFingerprint({
+                        bot: chunk.bot_id || 'primary',
+                        messageId: chunk.message_id,
+                        sha256: chunk.sha256,
+                        size: chunk.size,
+                        origin: 'upload'
+                    });
+                }
             }
             if (existingFile) db.supersedeFile(existingFile.id, fileId, { keepHistory: keepsHistory(config) });
             db.deletePendingUpload(pendingId);
@@ -287,6 +302,16 @@ export async function processFile(filePath, options) {
     };
 }
 
+/** A file that came back whole vouches for each of its chunks. Bookkeeping, so it never fails a download. */
+function rememberFingerprints(dataDir, fingerprints) {
+    if (fingerprints.length === 0) return;
+    try {
+        const db = new FileIndex(path.join(dataDir, 'index.db'));
+        db.init();
+        try { db.recordFingerprints(fingerprints); } finally { db.close(); }
+    } catch { }
+}
+
 /**
  * Retrieve a file from Telegram
  */
@@ -317,11 +342,23 @@ export async function retrieveFile(fileRecord, options) {
 
     const { createDownloadPipeline } = await import('./utils/download-stream.js');
 
+    // Every chunk that comes back is fingerprinted, but only remembered once
+    // the whole file has matched its hash.
+    const seen = [];
     const { readable } = await createDownloadPipeline({
         client,
         chunks,
         encryptor,
         compressor,
+        onChunkData({ chunk, data }) {
+            seen.push({
+                bot: chunk.bot_id || 'primary',
+                messageId: chunk.message_id,
+                sha256: crypto.createHash('sha256').update(data).digest('hex'),
+                size: data.length,
+                origin: 'file'
+            });
+        },
         onChunkDownloaded({ chunkIndex, totalChunks, bytesDownloaded, totalBytes }) {
             onProgress?.(`Downloading chunk ${chunkIndex + 1}/${totalChunks}...`);
             onByteProgress?.({ downloaded: bytesDownloaded, total: totalBytes, chunk: chunkIndex + 1, totalChunks });
@@ -354,6 +391,7 @@ export async function retrieveFile(fileRecord, options) {
         if (fileRecord.hash && downloadedHash !== fileRecord.hash) {
             throw new Error(`Integrity check failed: expected hash ${fileRecord.hash.substring(0, 12)}..., got ${downloadedHash.substring(0, 12)}...`);
         }
+        if (fileRecord.hash) rememberFingerprints(dataDir, seen);
 
         try {
             fs.renameSync(tempOutput, outputPath);

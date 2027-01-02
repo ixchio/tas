@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-164%20passing-success" alt="164 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-237%20passing-success" alt="237 Tests Passing">
 </p>
 
 <p align="center">
@@ -34,13 +34,13 @@
 
 ---
 
-> **TAS 3.3** — One `npm install`, one `tas init`, then `tas push yourfile.pdf`. TAS encrypts content locally and sends round-trip-safe chunks through the Bot API. It is experimental transport, not a durable backup service: Telegram can limit, remove, or terminate access. Keep an independent backup.
+> **TAS 3.4** — One `npm install`, one `tas init`, then `tas push yourfile.pdf`. TAS encrypts content locally and sends round-trip-safe chunks through the Bot API. It is experimental transport, not a durable backup service: Telegram can limit, remove, or terminate access. Keep an independent backup.
 
 ---
 
 ## What TAS Is
 
-TAS is a local-first CLI for moving encrypted file blobs through your own Telegram bots. Its SQLite index lives on your machine; content is encrypted before upload; completed mutations publish an encrypted recovery manifest you can use to rebuild the index.
+TAS is a local-first CLI for moving encrypted file blobs through your own Telegram bots. Its SQLite index lives on your machine; content is encrypted before upload; completed mutations publish an encrypted recovery manifest you can use to rebuild the index. The newest one is pinned in your chat with the bot, so a bot token and your password are enough to rebuild the vault on a new computer, and `tas drill` reads a sample of your chunks back to show that they are still intact.
 
 > **Operating boundary.** TAS is not unlimited storage, a backup guarantee, or a Telegram-supported cloud drive. Telegram provides no TAS quota, retention SLA, recovery service, or account guarantee. Its [Bot Developer Terms](https://telegram.org/tos/bot-developers) also restrict external apps that diverge into cloud-storage use cases. Use TAS only for data that already has an independent backup.
 
@@ -101,7 +101,8 @@ tas list                     # See everything you've stored
 TAS is for people who want a small, inspectable command-line transport rather than another account, dashboard, or opaque sync daemon. It makes the important state visible and keeps the recovery path in your hands.
 
 - **A local source of truth.** The index is SQLite, paths are exact, and nested directories behave consistently in sync and FUSE.
-- **A recovery story.** TAS writes an authenticated, encrypted remote manifest after completed changes; `tas index rebuild` can restore the file-to-message map when the local index is gone.
+- **A recovery story you can rehearse.** TAS writes an authenticated, encrypted remote manifest after completed changes and pins the newest one in the chat. `tas recover` rebuilds the vault on an empty computer from a bot token and your password, and `tas drill --from-zero` does that in a scratch folder, so you find out whether it works before you need it.
+- **Proof you can read.** Every new chunk has a SHA-256 fingerprint. `tas drill` reads a random sample back and says, in one sentence, how sure that makes you that the chunks are still what you uploaded.
 - **A clean automation surface.** Push, pull, search, tags, sync, and JSON output work from a shell, cron job, or CI runner.
 - **Deliberate multi-bot routing.** Each chunk records its owner, so a pool is inspectable and reversible instead of a hidden round-robin trick.
 - **No false promise.** The product is precise about the provider boundary: Telegram is not your storage vendor, and multi-bot mode is not a way around its rules.
@@ -185,15 +186,57 @@ tas bot endpoint http://127.0.0.1:8081 --password "$TAS_PASSWORD"  # Use a local
 
 ### 🧯 Index Recovery
 
-Every completed storage mutation publishes a gzip-compressed, AES-256-GCM-authenticated manifest containing the file/chunk mapping and tags. Ephemeral share tokens are deliberately excluded. The latest pointer is stored in `config.json`.
+Every completed storage mutation publishes a gzip-compressed, AES-256-GCM-authenticated manifest containing the file/chunk mapping, tags, chunk fingerprints, and the vault's own details (its seal, name, and which bots and chats hold the chunks, never a token). Ephemeral share tokens are deliberately excluded. The latest pointer is stored in `config.json`, and since 3.4 the newest manifest is also **pinned in your chat with the bot**.
 
 ```bash
 tas index backup                 # Publish a fresh encrypted recovery point
-tas index rebuild               # Authenticate and rebuild index.db
-tas index repair                # Inspect incomplete legacy index records
+tas index rebuild                # Authenticate and rebuild index.db (needs config.json)
+tas recover --token <bot token>  # Rebuild the whole vault on an empty computer
+tas index repair                 # Inspect incomplete legacy index records
 ```
 
-Keep `config.json` and your password separately: recovery cannot discover the latest manifest if both the database and config are lost.
+A bot cannot read a chat's history, but it can read the chat's pinned message. So a bot token and your password are enough: `tas recover` finds the pinned recovery point, opens it with your password, and writes a fresh `config.json` and `index.db`. A pool of bots keeps the recovery point with one bot (the primary, unless you moved it), so give that bot's token, or all of them with `--more-token`: TAS tries each, and every bot of the vault needs its token to read its own chunks. It never overwrites an existing vault unless you add `--force`, and then it keeps the old files beside the new ones.
+
+```bash
+TAS_DATA_DIR=~/.tas-new tas recover --token 123456:ABC...   # asks for your password, or set TAS_PASSWORD
+```
+
+Each time TAS saves the index, Telegram leaves a small "pinned" line in the chat. That is expected, and pins never make a sound. `tas status` and `tas doctor` say whether the newest recovery point is pinned. A vault last saved by TAS 3.3 or older has nothing pinned until its next push or `tas index backup`, so keep its `config.json` until then. Some chats may refuse pins; TAS then says so and recovery needs `config.json` as before.
+
+### 🔬 Vault Drill
+
+Telegram makes no promise about the chunks it holds, so TAS checks instead of hoping. Since 3.4 every new chunk gets a SHA-256 fingerprint when it is uploaded, kept in the index and in the recovery point. `tas drill` reads a random sample of chunks back, compares each one with its fingerprint, and says how sure that makes you.
+
+```bash
+tas drill                            # read 20 random chunks back (about 380 MB) and compare
+tas drill --census                   # also ask Telegram whether it still knows every chunk (nothing is downloaded)
+tas drill --from-zero                # also rebuild the vault from a bot token and the password alone, in a scratch folder, and open a file
+tas drill --chunks 100 --budget 2G   # read more, but stop at about 2 GB
+tas drill --notify                   # if something is wrong, send your chat a message: counts only, never a file name
+tas drill --history                  # the ledger of earlier drills
+tas drill --json                     # machine output. Exit code 0: clean, 1: problems, 2: could not run
+```
+
+```
+  Vault drill  3 chunks in the vault
+
+  biopsy     3 matched their fingerprint
+             20.0 MB read in 1.3s
+  census     Telegram still knows all 3 chunks
+  from zero  rebuilt in a scratch folder from the token and password alone: 2 files, opened notes.txt (5.9 KB) and its hash matched
+             recovery point saved just now
+
+  Every one of the 3 fingerprinted chunks was read back this window and matched.
+
+  Nothing wrong found
+
+  ·····························█  last 30 days
+```
+
+- **One sample, built up over a month.** Draws are made without replacement inside a window of 30 days, so all the drills of a window add up to one random sample. In a big vault the answer is a sentence such as "95% sure that under 1.0% of the 87,000 fingerprinted chunks are damaged". About 300 clean chunks give that for 1%, and about 460 give 99%. A nightly `tas drill --notify` in cron builds it up by itself; a small vault is read through completely and then starts over.
+- **A problem stays a problem.** A chunk that did not match is read again at every drill, and the drill keeps failing (exit code 1, and `tas doctor` says so) until it matches again or you store the file again.
+- **What it does not prove.** It does not say Telegram will keep your files tomorrow. A chunk outside the sample can still be damaged, and a single lost file is rarely in a sample, so use `--census`, which asks Telegram about every chunk without downloading anything. Chunks stored before 3.4 have no fingerprint: each drill reads a few of them to learn theirs (checking the size and header against the index), and they count from the next window. `tas verify --deep` fingerprints whole files at once.
+- **The alert is short on purpose.** Telegram reads that message, so it says how many chunks are in trouble and never which files. The names are on your screen.
 
 ### Legacy chunk recovery
 
@@ -337,15 +380,17 @@ TAS applies **client-side authenticated encryption**. TAS has no hosted service 
 | **Config Permissions** | `chmod 600 config.json` on creation | No world-readable secrets |
 | **Recovery Manifest** | gzip + AES-256-GCM; authenticated before SQLite import | Remote index recovery |
 | **Integrity** | SHA-256 hash verified on completed downloads | Detects mismatch/corruption |
+| **Chunk fingerprints** | SHA-256 of every stored chunk, kept in the index and the encrypted recovery point | `tas drill` detects changed or lost chunks |
 | **Share Server** | Binds `127.0.0.1` by default, XSS-escaped, RFC 6266 filenames | LAN-safe |
 
 ### What Telegram Actually Sees
 
 ```
 chunk-000000.tas  —  12.4 MB  —  caption: tas:c1:42:1/2
+tas-index.m1      —  encrypted recovery point, pinned  —  caption: tas:m1
 ```
 
-New uploads expose no user filename or original size in the document name, caption, or public WAS1 routing header. Telegram can still observe encrypted size, chunk count, timing, bot/chat identity, IP/network data, and message identifiers. Files uploaded by TAS 2.5 and older may still expose filename/size metadata until re-uploaded.
+New uploads expose no user filename or original size in the document name, caption, or public WAS1 routing header. Telegram can still observe encrypted size, chunk count, timing, bot/chat identity, IP/network data, and message identifiers. Files uploaded by TAS 2.5 and older may still expose filename/size metadata until re-uploaded. Telegram also sees that one message is pinned (the recovery point, encrypted) and the short alert that `tas drill --notify` sends, which holds counts and no file name.
 
 ### Threat Model
 
@@ -355,6 +400,7 @@ New uploads expose no user filename or original size in the document name, capti
 | Telegram observes traffic metadata | Not mitigated | Bot/chat, timing, encrypted sizes, and chunk counts remain visible |
 | Someone steals `config.json` | Partly mitigated | Tokens are encrypted; an offline password attack is still possible |
 | Tampered download | Mitigated | GCM authentication plus final SHA-256 verification |
+| Telegram changes or loses a chunk | Detected, not prevented | Fingerprints and `tas drill` notice it; TAS cannot bring back a chunk Telegram no longer has |
 | Local machine compromise | Not mitigated | A process with password/filesystem access can read plaintext and tokens |
 | Share link exposure | Limited | Localhost default, expiry, and download limits; the local server decrypts content |
 
@@ -371,7 +417,8 @@ Reliability mechanisms implemented by TAS (not an SLA):
 | **Integrity Verification** | Downloads are written to a private sibling file, SHA-256 verified, then atomically moved into place |
 | **Resume Uploads** | Network-stage chunks are persisted in SQLite; `tas sync start` resumes them automatically and `tas resume --yes` is available for scripts |
 | **Staging Cleanup** | Sync startup removes unreferenced TAS staging directories only after they are 24 hours old |
-| **Index Recovery** | Authenticated encrypted remote manifest; `tas index rebuild` restores file/chunk ownership |
+| **Index Recovery** | Authenticated encrypted remote manifest, pinned in the chat; `tas recover` rebuilds a vault from a bot token and the password, `tas index rebuild` restores file/chunk ownership |
+| **Vault Drill** | Random samples read back and compared with upload-time SHA-256 fingerprints, a census of every chunk, and a rebuild from nothing, all recorded in a ledger |
 | **Graceful Shutdown** | SIGINT/SIGTERM handled; staged chunks and SQLite WAL reduce partial-state risk |
 | **Self-Diagnostics** | Checks config/database/chunk limits, all bots, and a real native FUSE smoke mount |
 
@@ -398,11 +445,13 @@ tas search <query> [-t tag]       # 🔍 Find by filename or tag
 tas resume                        # 🔄 Inspect and resume interrupted uploads
 tas resume --yes                  # 🔄 Resume without an interactive action menu
 tas resume --clear                # 🧹 Remove pending state and staged chunks
-tas verify                        # ✅ Check every Telegram file reference
-tas verify --deep                 # ✅ Download/decrypt/hash every file (slow and bandwidth-heavy)
+tas verify                        # ✅ Ask Telegram about every chunk, 8 at a time (nothing is downloaded)
+tas verify --deep                 # ✅ Download/decrypt/hash every file (slow and bandwidth-heavy); also fingerprints old chunks
+tas drill [--census] [--from-zero]  # 🔬 Read a sample back, say how sure that makes you (--chunks, --budget, --notify, --history, --json)
 tas doctor                        # 🩺 Full system health check
-tas index backup                  # 🧯 Publish encrypted recovery manifest
+tas index backup                  # 🧯 Publish encrypted recovery manifest (pinned in the chat)
 tas index rebuild                 # 🧯 Restore index.db from that manifest
+tas recover --token <token>       # 🧯 Rebuild your vault on a new computer from a bot token and the password
 tas index repair                  # 🧯 Inspect incomplete legacy index records
 tas bot add|list|enable|disable|remove  # 🤖 Manage experimental bot pool
 tas bot set-token [id]           # 🤖 Replace a bot's token (default: primary)
@@ -468,7 +517,12 @@ TAS_DATA_DIR="/custom/path" # Override default ~/.tas data directory
 src/
 ├── cli.js                    # Commander-based CLI — all commands defined here
 ├── index.js                  # Core streaming upload/download pipeline
-├── manifest.js               # Encrypted remote index backup/rebuild
+├── manifest.js               # Encrypted remote index backup/rebuild, pinned in the chat
+├── recover.js                # Rebuild a vault from a bot token and the password
+├── proof/
+│   ├── drill.js              # Sampling windows, ledger, proof summary
+│   ├── bound.js              # Exact upper limit on the share of damaged chunks
+│   └── census.js             # Parallel "does Telegram still know this chunk?"
 ├── uploads/resume.js         # Non-interactive resume + stale staging cleanup
 ├── crypto/
 │   └── encryption.js         # AES-256-GCM + PBKDF2-SHA512 (600k iterations)
@@ -485,7 +539,7 @@ src/
 │   └── sync.js               # fs.watch folder watcher — Dropbox-style auto-sync
 └── utils/
     ├── download-stream.js     # Shared Telegram→Decrypt→Decompress pipeline
-    ├── compression.js         # Smart gzip (skips already-compressed formats)
+    ├── compression.js         # Smart gzip (skips known compressed formats and data that will not shrink)
     ├── chunker.js             # 19 MiB payloads + metadata-free public WAS1 headers
     ├── logical-path.js        # Portable exact paths + virtual directory tree
     ├── progress.js            # Terminal progress bars with MB/s + ETA
@@ -533,7 +587,8 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 | 📌 **19 MiB payload chunks** | Hosted Bot API uploads permit more, but `getFile` documents only 20 MB downloads. TAS stays below the read limit. |
 | 📌 **Multi-bot is experimental** | It distributes chunks and preserves ownership mapping; it is not redundancy or ban protection. |
 | 📌 **macOS needs a native build** | Install current macFUSE and Xcode Command Line Tools before installing TAS. `tas doctor` must pass its real FUSE smoke test before you mount data. |
-| 📌 **Recovery needs config** | `index.db` can be rebuilt from the encrypted manifest only if `config.json`, password, manifest message, and owning bot survive. |
+| 📌 **Recovery needs a pin or config** | Since 3.4 a bot token and your password are enough, as long as the last save pinned the recovery point in the chat (`tas status` says so). A vault last saved by an older TAS still needs `config.json`, password, manifest message, and owning bot. |
+| 📌 **Drills download data** | A plain `tas drill` reads 20 chunks, about 380 MB. Use `--chunks` and `--budget` to read less. |
 | 📌 **Old versions are kept** | Changed and deleted files stay on Telegram, encrypted, until you run `tas history clear`. Bots cannot delete messages older than 48 hours, so some may have to be deleted by hand in the bot's chat. |
 | 📌 **Internet required** | Telegram-backed — offline access requires files pulled locally first. |
 
@@ -545,11 +600,11 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 158 tests (crypto, history, paths, recovery, downloads, FUSE, sync, shares)
+npm test               # Run all 237 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 
-**Test coverage:** streaming encrypt/decrypt roundtrips · cross-API compat (buffer↔stream) · automatic resume and damaged staging · atomic download failures · private password files · truncation/corruption paths · Unicode filenames · WAS1 headers · FUSE and SMB compatibility
+**Test coverage:** streaming encrypt/decrypt roundtrips · cross-API compat (buffer↔stream) · automatic resume and damaged staging · atomic download failures · private password files · truncation/corruption paths · Unicode filenames · WAS1 headers · FUSE and SMB compatibility · recovery from a pinned message, sampling statistics, and a full push, drill, wipe, recover, pull run against a local fake Bot API
 
 PRs welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 

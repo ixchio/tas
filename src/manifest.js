@@ -5,6 +5,11 @@
  * keeps a compact encrypted snapshot of files/chunks/tags and stores
  * the latest manifest pointer in config.json. Losing index.db is recoverable as
  * long as config.json, the password, and the manifest message still exist.
+ *
+ * The newest manifest is also pinned in the chat, and it carries what config.json
+ * holds besides secrets (crest, bot names and chats). A bot can read a chat's
+ * pinned message without any history, so a bot token and the password are enough
+ * to rebuild the whole vault on a machine that has nothing (`tas recover`).
  */
 
 import fs from 'fs';
@@ -14,21 +19,51 @@ import zlib from 'zlib';
 import { FileIndex } from './db/index.js';
 import { Encryptor } from './crypto/encryption.js';
 import { TelegramPool } from './telegram/pool.js';
-import { loadConfig, saveConfig } from './utils/cli-helpers.js';
+import { getBotEntries, loadConfig, saveConfig } from './utils/cli-helpers.js';
 import { MAX_CHUNK_SIZE } from './utils/chunker.js';
 
 const queues = new Map();
 
+/** What the recovery point looks like in Telegram, so it can be found again. */
+export const MANIFEST_FILENAME = 'tas-index.m1';
+export const MANIFEST_CAPTION = 'tas:m1';
+
+/**
+ * What a fresh machine needs to know about a vault besides its files: the look,
+ * the name, and which bots and chats hold the chunks. Never a token.
+ */
+export function describeVault(config) {
+    if (!config) return null;
+    return {
+        crest: config.crest || null,
+        username: config.username || null,
+        createdAt: config.createdAt || null,
+        history: config.history !== false,
+        bots: getBotEntries(config).map(bot => ({
+            id: bot.id,
+            username: bot.username || null,
+            chatId: bot.chatId ?? null,
+            customApiUrl: bot.customApiUrl || null,
+            enabled: bot.enabled !== false
+        }))
+    };
+}
+
 /**
  * Encode the index for upload. The current files always come first: when the
- * history makes the manifest too big for one message, the oldest versions are
- * left out of the recovery point (they stay in the local index).
+ * history makes the manifest too big for one message, fingerprints go first
+ * (a drill learns them again) and then the oldest versions are left out of
+ * the recovery point (they stay in the local index).
  */
 function encodeManifest(snapshot, password, maxBytes) {
     const encode = manifest => new Encryptor(password).encrypt(
         zlib.gzipSync(Buffer.from(JSON.stringify(manifest)), { level: 9 })
     );
     let encrypted = encode(snapshot);
+    if (encrypted.length > maxBytes && snapshot.fingerprints?.length > 0) {
+        snapshot = { ...snapshot, fingerprints: [], fingerprintsLeftOut: snapshot.fingerprints.length };
+        encrypted = encode(snapshot);
+    }
     while (encrypted.length > maxBytes && snapshot.versions.length > 0) {
         const newestFirst = [...snapshot.versions].sort((a, b) =>
             a.removed_at < b.removed_at ? 1 : a.removed_at > b.removed_at ? -1 : b.id - a.id
@@ -49,11 +84,25 @@ function encodeManifest(snapshot, password, maxBytes) {
     return { snapshot, encrypted };
 }
 
+/**
+ * Which bot keeps the recovery point. A pool used to pick one by hashing the
+ * time, so the newest copy could sit in any of its chats and one bot token could
+ * not find it. It now stays with the bot that kept the last one, or else with the
+ * primary (or first enabled) bot.
+ */
+function recoveryBotId(pool, config, previous, routingKey) {
+    const enabled = getBotEntries(config || {}).filter(bot => bot.enabled !== false);
+    if (previous?.botId && enabled.some(bot => bot.id === previous.botId)) return previous.botId;
+    const home = enabled.find(bot => bot.id === 'primary') || enabled[0];
+    return home ? home.id : pool.selectBotId(routingKey, 0);
+}
+
 async function writeRemoteManifest({ dataDir, password, config, telegramPool, maxBytes = MAX_CHUNK_SIZE }) {
     const db = new FileIndex(path.join(dataDir, 'index.db'));
     db.init();
     const full = db.exportManifest();
     db.close();
+    full.vault = describeVault(loadConfig(dataDir));
 
     const { snapshot, encrypted } = encodeManifest(full, password, maxBytes);
     if (encrypted.length > maxBytes) {
@@ -65,14 +114,15 @@ async function writeRemoteManifest({ dataDir, password, config, telegramPool, ma
 
     const pool = telegramPool || new TelegramPool(dataDir, config.bots);
     const routingKey = `manifest:${snapshot.createdAt}`;
-    const botId = pool.selectBotId(routingKey, 0);
+    const current = loadConfig(dataDir);
+    const botId = recoveryBotId(pool, current, current?.remoteManifest, routingKey);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-manifest-'));
-    const manifestPath = path.join(tempDir, 'tas-index.m1');
+    const manifestPath = path.join(tempDir, MANIFEST_FILENAME);
     fs.writeFileSync(manifestPath, encrypted, { mode: 0o600 });
 
     let result;
     try {
-        result = await pool.sendFile(manifestPath, 'tas:m1', { botId, routingKey, chunkIndex: 0 });
+        result = await pool.sendFile(manifestPath, MANIFEST_CAPTION, { botId, routingKey, chunkIndex: 0 });
     } finally {
         try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { }
     }
@@ -89,16 +139,36 @@ async function writeRemoteManifest({ dataDir, password, config, telegramPool, ma
         files: snapshot.files.length,
         chunks: snapshot.chunks.length,
         versions: snapshot.versions.length,
-        versionsLeftOut: full.versions.length - snapshot.versions.length
+        versionsLeftOut: full.versions.length - snapshot.versions.length,
+        fingerprints: snapshot.fingerprints?.length || 0
     };
     saveConfig(dataDir, rawConfig);
 
+    // Pin it, so a bot token and the password are enough to find it again. A
+    // chat that refuses pins still has its recovery point; `tas doctor` says so.
+    let pinned = false;
+    if (typeof pool.pinMessage === 'function') {
+        try {
+            await pool.pinMessage(result.messageId, result.botId);
+            pinned = true;
+        } catch { }
+    }
+    const pointer = loadConfig(dataDir);
+    if (pointer?.remoteManifest?.messageId === String(result.messageId)) {
+        pointer.remoteManifest.pinned = pinned;
+        if (pinned) pointer.remoteManifest.pinnedAt = new Date().toISOString();
+        saveConfig(dataDir, pointer);
+    }
+
     // The new pointer is durable locally before the prior recovery point is
     // removed. Failure to remove merely leaves an encrypted orphan manifest.
-    if (previous?.messageId) {
+    if (previous?.messageId && String(previous.messageId) !== String(result.messageId)) {
+        if (previous.pinned && typeof pool.unpinMessage === 'function') {
+            try { await pool.unpinMessage(previous.messageId, previous.botId || null); } catch { }
+        }
         try { await pool.deleteMessage(previous.messageId, previous.botId || null); } catch { }
     }
-    return rawConfig.remoteManifest;
+    return { ...rawConfig.remoteManifest, pinned };
 }
 
 /** Serialize manifest writes inside one TAS process (notably sync workers). */
@@ -121,6 +191,11 @@ export async function downloadRemoteManifest({ dataDir, password, config, telegr
 
     const pool = telegramPool || new TelegramPool(dataDir, config.bots);
     const encrypted = await pool.downloadFile(pointer.fileId, pointer.botId || null);
+    return decodeManifest(encrypted, password);
+}
+
+/** Open a downloaded manifest: authenticate, decompress, check its shape. */
+export function decodeManifest(encrypted, password) {
     let manifest;
     try {
         const compressed = new Encryptor(password).decrypt(encrypted);

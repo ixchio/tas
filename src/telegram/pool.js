@@ -103,7 +103,27 @@ export class TelegramPool {
 
     async getFile(fileId, botId = null) {
         const client = await this._getClient(botId);
-        return client.bot.getFile(fileId);
+        return client.getFileInfo(fileId);
+    }
+
+    async sendText(text, botId = null, options = {}) {
+        const client = await this._getClient(botId);
+        return client.sendText(text, options);
+    }
+
+    async pinMessage(messageId, botId = null) {
+        const client = await this._getClient(botId);
+        return client.pinMessage(messageId);
+    }
+
+    async unpinMessage(messageId, botId = null) {
+        const client = await this._getClient(botId);
+        return client.unpinMessage(messageId);
+    }
+
+    async getPinnedMessage(botId = null) {
+        const client = await this._getClient(botId);
+        return client.getPinnedMessage();
     }
 
     async deleteMessage(messageId, botId = null) {

@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { bytes, clean, crest, crestId, fit, seal, when, width } from '../src/utils/ui.js';
+import { ago, bytes, clean, crest, crestId, fit, seal, strip, when, width } from '../src/utils/ui.js';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
 const plain = text => text.replace(/\u001b\[[\d;]*m/g, '');
@@ -49,5 +49,20 @@ describe('terminal output', () => {
         assert.equal(when(new Date(2027, 0, 18, 9, 5), now), 'Mon 09:05');
         assert.equal(when(new Date(2027, 0, 2, 9, 5), now), '2 Jan 09:05');
         assert.equal(when(new Date(2026, 5, 2, 9, 5), now), '2 Jun 2026');
+    });
+
+    it('says how long ago in the words a person would use', () => {
+        const now = new Date(2027, 2, 1, 12, 0);
+        const before = minutes => new Date(now.getTime() - minutes * 60_000);
+        assert.deepEqual(
+            [0, 1, 5, 59, 60, 150, 1440, 2 * 1440, 13 * 1440, 30 * 1440, 100 * 1440].map(minutes => ago(before(minutes), now)),
+            ['just now', 'just now', '5 minutes ago', '59 minutes ago', 'an hour ago', '3 hours ago', 'yesterday', '2 days ago', '13 days ago', '4 weeks ago', '3 months ago']
+        );
+        assert.equal(ago(new Date(now.getTime() + 60_000), now), 'just now', 'a clock that runs ahead does not say "-1 minutes"');
+    });
+
+    it('draws a month of drills as one cell per day', () => {
+        assert.equal(plain(strip(['clean', 'none', 'problem', 'clean'])), '█·██');
+        assert.equal(plain(strip([])), '');
     });
 });
