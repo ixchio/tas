@@ -16,6 +16,9 @@ All notable changes to TAS (Telegram as Storage) will be documented in this file
 
 Measured against a fake Bot API that gives each connection 1.4 MB/s up and 0.8 MB/s down, with 150 ms per request (the speeds of a real 45 MB test: 34 s up, 58 s down): the same 45 MB file went from 35 s to 18 s up and from 60 s to 26 s down. Against a fake server whose whole line is 1.4 MB/s up and 0.8 MB/s down, so one chunk already fills it, nothing changed (35 s and 60 s before, 35 s and 58 s after). Not measured against the real Telegram or Google, so the gain on a real line depends on whether one connection or the whole line is the limit.
 
+### Changed — a new website
+- **ixchio.github.io/tas is new.** Drop a file on it and it draws the mark tas gives that file, in your own browser. A switch at the top turns the whole page into what Telegram gets. It loads nothing from other sites, where the old page fetched its fonts from Google.
+
 ### Changed — a README of one page
 - **The README is one page** with one moving picture: your files on the left, what Telegram gets on the right. Everything else moved to `docs/` and was checked against the program: the guide, more storage, recovery, security, every command, and automation.
 - **Google Drive has its own part**: one command if you know what an OAuth client is, three steps if you do not, and how to sign in again. It uses Google's Personal mode for the app, which has nothing to publish and no 7 day logout.
