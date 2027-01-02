@@ -38,6 +38,12 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - 303 tests cover chunks on the way several at a time (limits, order, failures, Telegram's start spacing and flood rule, a fake server that is slow per connection), storage beyond Telegram (S3, folders, Google Drive, Dropbox, OneDrive), big chunks on a local Bot API server, chunk fingerprints, the drill's sampling statistics, recovery from a pinned message (fake Bot API over HTTP), a full push/drill/wipe/recover/pull run through the CLI, file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
 - Telegram network tests use local fakes (`tests/helpers/fake-bot-api.js` speaks the Bot API over HTTP, `tests/helpers/memory-pool.js` is an in-memory pool); the suite never requires a live bot token
 
+## Docs
+- `README.md` is one page on purpose: logo, one moving picture, start, six commands, the catch, links. New features get a line in `docs/`, not a section in the README. No badges, no emoji
+- `docs/guide.md` (daily use), `storage.md` (drives, buckets, folders, more bots), `recovery.md` (recover, drill), `security.md`, `commands.md` (every command and flag, keep it equal to `--help`), `automation.md` (cron, systemd, Docker, CI). `docs/index.html` is the website; `.nojekyll` keeps the Markdown files as they are
+- `assets/tas.svg` is `crest('tas')` from `src/utils/ui.js`. `assets/hero-*.webp` is the README picture (dark is transparent, light is white and also the fallback on npm, still is for reduced motion). `assets/demo.gif` and `docs/terminal.png` are also shown by the npm page of older versions, so replace them in place and never delete them
+- The wording that tas is not a backup, that Telegram can end access, and the link to the Bot Developer Terms must stay in the README
+
 ## Common Pitfalls
 - `findByName`/`findByHash` use LIKE queries — wildcards must be escaped
 - `cleanExpiredShares` compares ISO date strings directly (not SQL date functions)
@@ -58,4 +64,3 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - A `TokenSource` refresh is shared by every request that asks while it is under way; with chunks in parallel, six requests must not make six refreshes
 - Version in `src/utils/branding.js` must match `package.json` version
 - `Chunker` class in `chunker.js` is dead code — superseded by streaming chunker in `index.js`
-- `formatBytes` still has 3 implementations: `cli.js`, `branding.js` (as `formatSize`), `progress.js`

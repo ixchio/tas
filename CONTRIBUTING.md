@@ -1,64 +1,46 @@
-# Contributing to TAS
+# Contributing
 
-Thanks for your interest in contributing! Here's how you can help.
+Bug reports, ideas and pull requests are welcome in the [issues](https://github.com/ixchio/tas/issues). For a bug, add what `tas doctor` prints, your system and your Node version. Check first that no name or path in it is private. For a security problem, follow the [security policy](SECURITY.md) instead.
 
-## Quick Start
+## Run it
 
 ```bash
 git clone https://github.com/ixchio/tas
 cd tas
 npm install
-npm test  # 71 tests should pass
-```
-
-## Ways to Contribute
-
-### Report Bugs
-- Open an issue with steps to reproduce
-- Include your Node.js version and OS
-
-### Suggest Features
-- Open an issue with the `enhancement` label
-- Explain the use case
-
-### Submit Code
-1. Fork the repo
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Run tests (`npm test`)
-5. Commit (`git commit -m 'Add amazing feature'`)
-6. Push (`git push origin feature/amazing-feature`)
-7. Open a Pull Request
-
-## Code Style
-
-- Use ES modules (`import`/`export`)
-- 4-space indentation
-- Meaningful variable names
-- Add JSDoc comments for public functions
-
-## Testing
-
-```bash
 npm test
 ```
 
-All tests must pass before merging.
+On Linux the mount needs `fuse`, `libfuse-dev` and a compiler (`sudo apt install fuse libfuse-dev build-essential`). The tests need no bot and no network: Telegram, the drives and the buckets are played by small local servers in `tests/helpers/`. They run on Node 18, 20 and 22 for every pull request.
 
-## Project Structure
+## Send a change
+
+1. Fork, and make a branch.
+2. Change it, with a test that fails without your change.
+3. `npm test`, then open the pull request.
+
+ES modules, four spaces, and a comment where the reason is not obvious.
+
+## Where things are
 
 ```
 src/
-├── cli.js           # CLI commands
-├── index.js         # Upload/download pipeline
-├── crypto/          # AES-256-GCM encryption
-├── db/              # SQLite file index
-├── fuse/            # FUSE mount
-├── sync/            # Folder sync engine
-├── telegram/        # Bot API client
-└── utils/           # Compression, chunking, progress
+  cli.js           every command
+  index.js         upload and download
+  manifest.js      the recovery point: encrypt, send, pin, read back
+  recover.js       a vault from a bot token and the password
+  crypto/          AES-256-GCM, PBKDF2
+  db/              the SQLite list: files, chunks, versions, tags, links
+  telegram/        the Bot API client, and the pool that routes every chunk
+  storage/         Google Drive, OneDrive, Dropbox, S3, folders
+  uploads/         sending several chunks at once, and resuming
+  proof/           the drill: sampling, fingerprints, the census
+  fuse/            the mounted folder
+  sync/            watched folders
+  share/           the download page
+  utils/           compression, chunks, seals and everything on the screen
+tests/             node --test
+docs/              these pages, and the website
 ```
 
-## Questions?
-
-Open an issue or reach out on GitHub.
+[AGENTS.md](AGENTS.md) has the details that are easy to get wrong.
