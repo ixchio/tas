@@ -39,7 +39,7 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - Telegram network tests use local fakes (`tests/helpers/fake-bot-api.js` speaks the Bot API over HTTP, `tests/helpers/memory-pool.js` is an in-memory pool); the suite never requires a live bot token
 
 ## Docs
-- `README.md` is one page on purpose: logo, one moving picture, start, six commands, the catch, links. New features get a line in `docs/`, not a section in the README. No badges, no emoji
+- `README.md` is one page on purpose: logo, one moving picture, start, five commands, Google Drive, the catch, links. New features get a line in `docs/`, not a section in the README. No badges, no emoji
 - `docs/guide.md` (daily use), `storage.md` (drives, buckets, folders, more bots), `recovery.md` (recover, drill), `security.md`, `commands.md` (every command and flag, keep it equal to `--help`), `automation.md` (cron, systemd, Docker, CI). `docs/index.html` is the website; `.nojekyll` keeps the Markdown files as they are
 - `assets/tas.svg` is `crest('tas')` from `src/utils/ui.js`. `assets/hero-*.webp` is the README picture (dark is transparent, light is white and also the fallback on npm, still is for reduced motion). `assets/demo.gif` and `docs/terminal.png` are also shown by the npm page of older versions, so replace them in place and never delete them
 - The wording that tas is not a backup, that Telegram can end access, and the link to the Bot Developer Terms must stay in the README

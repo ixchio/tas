@@ -18,6 +18,7 @@ Measured against a fake Bot API that gives each connection 1.4 MB/s up and 0.8 M
 
 ### Changed — a README of one page
 - **The README is one page** with one moving picture: your files on the left, what Telegram gets on the right. Everything else moved to `docs/` and was checked against the program: the guide, more storage, recovery, security, every command, and automation.
+- **Google Drive has its own part**: one command if you know what an OAuth client is, three steps if you do not, and how to sign in again. It uses Google's Personal mode for the app, which has nothing to publish and no 7 day logout.
 - **The recording is new.** It shows a made-up vault and is 190 KB, where the old one was 8 MB.
 - **The GitHub Actions example was wrong.** It ran `tas init` every night, which starts an empty vault each time, so earlier nights dropped out of the recovery point. It now opens the vault with `tas recover` and adds to it.
 

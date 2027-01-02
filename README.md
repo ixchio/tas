@@ -39,9 +39,6 @@ tas restore notes.md --at "last tuesday"
 # a folder that stores itself
 tas sync add ~/Documents
 
-# more room, from your Google Drive
-tas bot add-storage gdrive
-
 # a spot check on what is stored
 tas drill
 
@@ -49,7 +46,38 @@ tas drill
 tas recover
 ```
 
-OneDrive, Dropbox, S3 buckets and plain disks add room the same way.
+### Out of room? Plug in Google Drive
+
+Telegram and your Google Drive, used as one big vault. Files are encrypted first, so Google gets the same grey static Telegram does.
+
+**If you are a genius,** here is the command:
+
+```bash
+tas bot add-storage gdrive \
+    --login browser
+```
+
+**If you are a normal human,** it just asked for a client ID and a secret and you said "a what?". Five minutes, once:
+
+1. Open Google's [Personal mode page](https://console.cloud.google.com/auth/overview/personal). Pick **Desktop app**, accept the terms, press **Continue**. Copy the ID and the secret. The secret is shown once, so don't blink.
+2. [Turn on the Drive API](https://console.cloud.google.com/apis/enableflow;apiid=drive.googleapis.com) in that same project. Yes, you made an app for Drive and Drive still wants an invitation.
+3. Run the command above. Paste both (the secret stays hidden and out of your shell history), open the link it prints and say yes with the same Google account.
+
+Now go count your new gigabytes:
+
+```bash
+tas bot space
+```
+
+A free Google account brings up to 15 GB, shared with Gmail and Photos. A bigger plan brings all of it. tas only sees the files it made, so your 4,000 screenshots are none of its business.
+
+**Google logged you out?** Rude, and fixable. Same storage, same files, fresh sign-in:
+
+```bash
+tas bot relogin gdrive --login browser
+```
+
+No Personal mode for you, or no browser on that machine? [The long way](docs/storage.md#google-drive) works too. OneDrive, Dropbox, S3 buckets and plain disks [plug in the same way](docs/storage.md).
 
 ### The catch
 

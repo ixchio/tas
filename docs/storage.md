@@ -23,22 +23,40 @@ Google Drive has been used on a real account: a 45 MB file, spread over Telegram
 
 ## Google Drive
 
-Google lets only registered apps sign people in, so you register your own. It is free and takes a few minutes. tas ships no shared app on purpose: with your own, nobody else's limits or outages reach you.
+Google lets only registered apps sign people in, so you register your own. It is free and takes a few minutes. tas ships no shared app on purpose: with your own, nobody else's limits or outages reach you. There are two ways to make the app.
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), choose or create a project and enable the **Google Drive API**.
-2. Set up the consent screen. While it is in Testing, add your own Google account as a test user.
-3. Create an OAuth client of the type **Desktop app**. A "Web application" client fails with `redirect_uri_mismatch`.
-4. Run this. It asks for the client ID and the secret (which stays hidden), then prints a link. Sign in there and the page sends you back to tas.
+### Personal mode, the short way
+
+Google's console has a mode for an app that only you use. There is nothing to publish or verify, and Google does not end its sign-in after 7 days.
+
+1. Signed in to the Google account whose Drive you want, open [Personal mode](https://console.cloud.google.com/auth/overview/personal). It makes a new project for you.
+2. Choose **Desktop app**, leave the AI agent box unticked, accept the terms and press **Continue**. Copy the client ID and the secret. The secret is shown only once.
+3. [Enable the Google Drive API](https://console.cloud.google.com/apis/enableflow;apiid=drive.googleapis.com) in that same project.
+4. Run this. It asks for the two (the secret stays hidden), then prints a link. Open it, approve with the same account, and the page sends you back to tas.
 
 ```bash
 tas bot add-storage gdrive --login browser
 ```
 
-tas sees only the files it created itself, never the rest of your Drive. What it stores counts against your Drive's space.
+Only the account that made a Personal mode app can sign in to it, and an existing project cannot be switched to Personal mode. These steps come from Google's help pages as of December 2026. The real sign-ins tas has been run with used the long way.
+
+### A normal app, the long way
+
+For when Google offers you no Personal mode, or the computer has no browser.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), choose or create a project and enable the **Google Drive API**.
+2. Set up the consent screen. While it is in Testing, add your own Google account as a test user.
+3. Create an OAuth client of the type **Desktop app**. A "Web application" client fails with `redirect_uri_mismatch`.
+4. Run the command above.
 
 While the consent screen is in Testing, Google ends the sign-in after 7 days. Publish the consent screen to lift that, or run `tas bot relogin` when it happens.
 
-No browser on that computer? Create a client of the type "TVs and Limited Input devices" and leave out `--login browser`. tas then shows a code to type at google.com/device. If Google refuses that type, tas switches to the browser by itself.
+No browser on that computer? Create a client of the type "TVs and Limited Input devices" instead and leave out `--login browser`. tas then shows a code to type at google.com/device.
+
+### Good to know
+
+- tas sees only the files it created itself, never the rest of your Drive. What it stores counts against your Drive's space.
+- A new app cannot see what an old app stored. To change apps, look at `tas bot list` first. If the Drive holds 0 chunks, run `tas bot relogin gdrive --new-app --login browser`. If it holds some, pull those files, remove them with `tas rm --hard`, change the app, and push them again.
 
 ## OneDrive and Dropbox
 
@@ -58,10 +76,10 @@ tas asks for its own app folder only. `--redirect-port` changes the port that Dr
 
 ## When a sign-in ends
 
-You can revoke the access, the app's secret can be replaced, and Google ends a Testing sign-in after 7 days. tas then says `The sign-in to Google Drive has ended`. Sign in again under the same name, and what is stored there can be read again:
+You can revoke the access, the app's secret can be replaced, and Google ends a Testing sign-in after 7 days (a Personal mode app does not have that limit). tas then says `The sign-in to Google Drive has ended`. Sign in again under the same name, and what is stored there can be read again:
 
 ```bash
-tas bot relogin gdrive
+tas bot relogin gdrive --login browser   # OneDrive and Dropbox: tas bot relogin <id>
 ```
 
 - It refuses a sign-in that cannot see what tas stored there, such as another Google account. `--force` saves it anyway.
