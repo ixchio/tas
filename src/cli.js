@@ -11,7 +11,7 @@ import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
 import { StorageClient, isTelegramBot, describeStorage, STORAGE_TYPES } from './storage/client.js';
 import { DRIVE_PROVIDERS } from './storage/drives.js';
-import { deviceLogin, pkceStart, pkceFinish } from './storage/oauth.js';
+import { browserLogin, deviceLogin, pkceStart, pkceFinish } from './storage/oauth.js';
 import { Encryptor } from './crypto/encryption.js';
 import { Compressor } from './utils/compression.js';
 import { FileIndex } from './db/index.js';
@@ -445,8 +445,12 @@ botCmd
     .option('--client-id <id>', 'gdrive, onedrive, dropbox: your own app id from the provider (or TAS_CLIENT_ID)')
     .option('--client-secret <secret>', 'gdrive: your app secret (or TAS_CLIENT_SECRET)')
     .option('--refresh-token <token>', 'gdrive, onedrive, dropbox: skip the sign-in and use a token you already have')
+    .option('--redirect-port <n>', 'gdrive, onedrive, dropbox: port for the browser sign-in on this computer (Dropbox needs it registered exactly; default 53682)')
+    .option('--login <how>', 'gdrive, onedrive, dropbox: browser (open a link on this computer), device (type a code at a web page) or code (paste a code, Dropbox)')
     .option('--api-base <url>', 'drives: use another API address (for tests)')
     .option('--token-url <url>', 'drives: use another token address (for tests)')
+    .option('--device-url <url>', 'drives: use another device sign-in address (for tests)')
+    .option('--auth-url <url>', 'drives: use another sign-in page address (for tests)')
     .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
     .action(async (type, options) => {
         if (!STORAGE_TYPES.includes(type)) throw new Error(`Storage type must be ${STORAGE_TYPES.join(' or ')}`);
@@ -480,17 +484,51 @@ botCmd
                 ...(options.tokenUrl ? { tokenUrl: options.tokenUrl } : {})
             };
             let refreshToken = options.refreshToken;
-            if (!refreshToken && provider.flow === 'device') {
-                refreshToken = await deviceLogin({
-                    deviceUrl: provider.deviceUrl, tokenUrl: options.tokenUrl || provider.tokenUrl,
-                    clientId, clientSecret, scope: provider.scope,
-                    onCode: ({ url, code }) => ui.note(`Open ${url} and type the code ${code}, then approve. tas waits here.`)
-                });
-            } else if (!refreshToken) {
-                const { url, verifier } = pkceStart({ authorizeUrl: provider.authorizeUrl, clientId });
-                ui.note(`Open this link, approve, and copy the code it shows:\n${url}`);
+            const how = options.login;
+            if (how && !['browser', 'device', 'code'].includes(how)) throw new Error('--login must be browser, device or code');
+            if (how === 'device' && provider.flow !== 'device') throw new Error(`${provider.label} has no code-at-a-web-page sign-in. Use --login browser or --login code`);
+            if (how === 'code' && provider.flow !== 'code') throw new Error(`Only Dropbox asks you to paste a code. Use --login browser or --login device for ${provider.label}`);
+            const tokenUrl = options.tokenUrl || provider.tokenUrl;
+            const browser = () => browserLogin({
+                authorizeUrl: options.authUrl || provider.authorizeUrl, tokenUrl, clientId, clientSecret, scope: provider.scope,
+                ...provider.loopback,
+                ...(options.redirectPort !== undefined ? { port: Number(options.redirectPort) } : {}),
+                onUrl: ({ url, redirectUri }) => {
+                    const needs = {
+                        gdrive: 'The Google client must be the "Desktop app" type.',
+                        onedrive: 'The app must list http://localhost as a redirect address, under "Mobile and desktop applications".',
+                        dropbox: `The Dropbox app must list ${redirectUri} as a redirect address.`
+                    }[type];
+                    ui.note(`Open this link in a browser on this computer, sign in and approve. tas waits here. ${needs}`);
+                    ui.print(`  ${url}`);
+                }
+            });
+            const device = () => deviceLogin({
+                deviceUrl: options.deviceUrl || provider.deviceUrl, tokenUrl,
+                clientId, clientSecret, scope: provider.scope,
+                onCode: ({ url, code }) => ui.note(`Open ${url} and type the code ${code}, then approve. tas waits here.`)
+            });
+            const paste = async () => {
+                const { url, verifier } = pkceStart({ authorizeUrl: options.authUrl || provider.authorizeUrl, clientId });
+                ui.note('Open this link, approve, and copy the code it shows:');
+                ui.print(`  ${url}`);
                 const code = (await askSecret('Code from Dropbox', value => value ? true : 'Required')).trim();
-                refreshToken = await pkceFinish({ tokenUrl: options.tokenUrl || provider.tokenUrl, clientId, code, verifier });
+                return pkceFinish({ tokenUrl, clientId, code, verifier });
+            };
+            if (!refreshToken) {
+                const mode = how || provider.flow;
+                if (mode === 'browser') refreshToken = await browser();
+                else if (mode === 'code') refreshToken = await paste();
+                else {
+                    try {
+                        refreshToken = await device();
+                    } catch (error) {
+                        // A Google "Desktop app" client is refused before any code is shown: the browser sign-in takes it.
+                        if (how === 'device' || error.phase !== 'start' || !provider.loopback) throw error;
+                        ui.note(`${provider.label} would not start the code sign-in for this app (${error.message}). Trying the browser sign-in instead.`);
+                        refreshToken = await browser();
+                    }
+                }
             }
             credentials = JSON.stringify({ clientId, ...(clientSecret ? { clientSecret } : {}), refreshToken });
         } else {

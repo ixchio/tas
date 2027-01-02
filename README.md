@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-259%20passing-success" alt="259 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-267%20passing-success" alt="267 Tests Passing">
 </p>
 
 <p align="center">
@@ -210,9 +210,10 @@ Chunks can also go to Google Drive, Dropbox, OneDrive, a bucket or a folder, rou
 
 ```bash
 # Google Drive, OneDrive, Dropbox: sign in once, tas keeps only a token (encrypted with your password)
-tas bot add-storage gdrive   --client-id <id> --client-secret <secret>   # shows a code to type at google.com/device
-tas bot add-storage onedrive --client-id <id>                            # shows a code to type at microsoft.com/link
-tas bot add-storage dropbox  --client-id <id>                            # shows a link, you paste the code back
+tas bot add-storage gdrive   --client-id <id> --client-secret <secret>
+tas bot add-storage onedrive --client-id <id>
+tas bot add-storage dropbox  --client-id <id>
+tas bot add-storage dropbox  --client-id <id> --login browser   # one click, once the redirect address below is registered
 tas bot space                        # room left in each, and the total of what the services state
 
 # Google Cloud Storage, Backblaze B2, Cloudflare R2, Wasabi, AWS S3, MinIO
@@ -224,7 +225,15 @@ tas bot add-storage folder --path ~/GoogleDrive/tas --name drive
 tas bot list
 ```
 
-Google, Microsoft and Dropbox only let an app sign people in if the app is registered with them, which is free and takes a few minutes (Google Cloud console "OAuth client" of type TVs and limited-input devices; Azure "App registration" with public client flows on; Dropbox "App console" with an app folder). tas ships no shared app on purpose: yours is yours, so no one else's limits or outages reach you. tas asks for the narrowest access each offers: only files it created in Google Drive, only its own app folder in OneDrive and Dropbox. Dropbox and OneDrive take chunks up to 150 MB and 250 MB. Uploads to Drive count against that Drive's quota, and `tas bot space` shows it.
+Google, Microsoft and Dropbox only let an app sign people in if the app is registered with them. That is free and takes a few minutes. tas ships no shared app on purpose: yours is yours, so no one else's limits or outages reach you. Register it once and pick how to sign in:
+
+| | Register | Sign in (default) | `--login browser` needs |
+|---|---|---|---|
+| Google Drive | Google Cloud console: enable the Drive API, publish the consent screen (in "Testing" Google ends the sign-in after 7 days), create an OAuth client | type a code at google.com/device (client type "TVs and Limited Input devices"). If Google refuses that type, tas switches to the browser by itself | client type "Desktop app" |
+| OneDrive | Azure "App registration" for personal accounts, platform "Mobile and desktop applications", public client flows on | type a code at microsoft.com/link | redirect address `http://localhost` |
+| Dropbox | Dropbox "App console", access "App folder" | open a link, paste the code back | redirect address `http://localhost:53682/` (Dropbox wants the port exact; `--redirect-port` changes it) |
+
+`--login browser` prints a link. You sign in there and the page sends you back to tas on this computer, so nothing is typed or pasted. `--login device` and `--login code` pick the other ways. tas asks for the narrowest access each offers: only files it created in Google Drive, only its own app folder in OneDrive and Dropbox. Dropbox and OneDrive take chunks up to 150 MB and 250 MB. Uploads to Drive count against that Drive's quota, and `tas bot space` shows it.
 
 tas stores and reads back a test file before it saves anything. New chunks are spread over Telegram and every added storage, and `verify`, `drill`, pulls and mounts find each chunk where it went. The recovery point stays in Telegram, so after `tas recover` you add the storage again (its keys are never in Telegram). Tested against fake servers that check the sign-in and the calls, not against the real services yet. Remember you pay for what a bucket holds.
 
@@ -626,7 +635,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 259 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
+npm test               # Run all 267 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 

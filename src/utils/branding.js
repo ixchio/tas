@@ -1,4 +1,4 @@
 /** Name and version of TAS. */
 
 // Must match package.json.
-export const VERSION = '3.7.1';
+export const VERSION = '3.7.2';
