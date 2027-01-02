@@ -118,6 +118,26 @@ describe('Vault drill', () => {
         assert.equal(result.goneChunks, 1);
     });
 
+    it('leaves two chunks alone that share a message number from different chats, and checks the good one again once the dead entry is gone', async () => {
+        const seeded = seedVault(db, pool, 3);
+        // A vault set up again with a new chat keeps its old rows: same bot, same message number, a file id nobody can open.
+        const dead = db.addFile({ filename: 'old.jpg', hash: 'f'.repeat(64), originalSize: 10, storedSize: 10, chunks: 1, compressed: false });
+        db.addChunk(dead, 0, String(seeded[1].messageId), 10, 'dead-file-id', null);
+        db.markChunkSeen('primary', seeded[1].messageId, '2027-01-01T00:00:00.000Z', false); // an earlier drill called it gone
+
+        const first = await drill();
+        assert.equal(first.ambiguousChunks, 2);
+        assert.equal(first.biopsy.asked, 2, 'only the unambiguous chunks are read');
+        assert.equal(first.biopsy.gone, 0, 'the dead file id is not mistaken for a lost chunk');
+        assert.ok(!pool.downloads.includes('dead-file-id'));
+
+        db.db.prepare('DELETE FROM chunks WHERE file_id = ?').run(dead);
+        const second = await drill({ now: later(1) });
+        assert.equal(second.ambiguousChunks, 0);
+        assert.equal(second.problems, 0, 'the chunk that was wrongly called gone is read and cleared');
+        assert.equal(db.getChunkCheck('primary', seeded[1].messageId).gone_at, null);
+    });
+
     it('does not blame the vault when Telegram cannot be reached', async () => {
         seedVault(db, pool, 5);
         pool.offline = true;

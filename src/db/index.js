@@ -1012,22 +1012,28 @@ export class FileIndex {
 
   /** Every chunk a file or kept version uses, once, with what is known about it. */
   listProofChunks() {
-    return this.db.prepare(`
+    const rows = this.db.prepare(`
       SELECT r.bot, r.raw_bot AS bot_id, r.message_id, r.file_telegram_id, r.size, r.current,
              c.sha256, c.origin, c.first_seen_at, c.fingerprinted_at, c.last_read_at,
              c.last_seen_at, c.last_problem_at, c.last_problem, c.sampled_at, c.sampled_ok, c.gone_at
       FROM (
-        SELECT bot, MAX(raw_bot) AS raw_bot, message_id, MAX(file_telegram_id) AS file_telegram_id,
+        SELECT bot, MAX(raw_bot) AS raw_bot, message_id, file_telegram_id,
                MAX(size) AS size, MAX(current) AS current
         FROM (
           SELECT COALESCE(bot_id, 'primary') AS bot, bot_id AS raw_bot, message_id, file_telegram_id, size, 1 AS current FROM chunks
           UNION ALL
           SELECT COALESCE(bot_id, 'primary'), bot_id, message_id, file_telegram_id, size, 0 FROM version_chunks
-        ) GROUP BY bot, message_id
+        ) GROUP BY bot, message_id, file_telegram_id
       ) r
       LEFT JOIN chunk_checks c ON c.bot = r.bot AND c.message_id = r.message_id
       ORDER BY r.bot, CAST(r.message_id AS INTEGER)
     `).all();
+    // The same message number from two different chats (a vault set up again with a new
+    // chat keeps its old rows) names two different chunks. Their checks would share one
+    // row, so the drill leaves them alone instead of mixing them up.
+    const seen = new Map();
+    for (const row of rows) seen.set(`${row.bot}\u0000${row.message_id}`, (seen.get(`${row.bot}\u0000${row.message_id}`) || 0) + 1);
+    return rows.map(row => (seen.get(`${row.bot}\u0000${row.message_id}`) > 1 ? { ...row, ambiguous: true } : row));
   }
 
   /**
@@ -1125,7 +1131,7 @@ export class FileIndex {
   /** A drill read this chunk and its bytes matched the fingerprint. */
   markChunkVerified(bot, messageId, at, { sampled = false } = {}) {
     this.db.prepare(`
-      UPDATE chunk_checks SET last_read_at = @at, last_problem_at = NULL, last_problem = NULL,
+      UPDATE chunk_checks SET last_read_at = @at, last_problem_at = NULL, last_problem = NULL, gone_at = NULL,
         sampled_at = CASE WHEN @sampled THEN @at ELSE sampled_at END,
         sampled_ok = CASE WHEN @sampled THEN 1 ELSE sampled_ok END
       WHERE bot = @bot AND message_id = @message_id

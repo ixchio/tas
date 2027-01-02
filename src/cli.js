@@ -2458,13 +2458,16 @@ function showDrill(result, { chunks }) {
         ui.warn(`${ui.count(zero.notInRecovery.length, 'file')} added since the recovery point was saved`, 'Run `tas index backup` to save a new one.');
     }
 
+    if (result.ambiguousChunks > 0) {
+        ui.note(`${ui.count(result.ambiguousChunks, 'chunk')} skipped: another chunk from an earlier chat has the same Telegram message number. Remove the entry that cannot be read (\`tas rm --hard <file>\`) and the drill checks the other again.`);
+    }
     ui.print();
     if (result.problems > 0) {
         const headline = [];
         if (result.problemChunks.length > 0) headline.push(`${ui.count(result.problemChunks.length, 'chunk')} in trouble`);
         if (zero?.error) headline.push('the recovery point could not be rebuilt');
         ui.warn(headline.join(', '),
-            result.files.length > 0 ? `In: ${result.files.slice(0, 10).map(ui.clean).join(', ')}${result.files.length > 10 ? `, and ${result.files.length - 10} more` : ''}. If you still have them, store them again with \`tas push <file>\`.` : '');
+            result.files.length > 0 ? `In: ${result.files.slice(0, 10).map(ui.clean).join(', ')}${result.files.length > 10 ? `, and ${result.files.length - 10} more` : ''}. If you still have them, remove the unreadable entry with \`tas rm --hard <file>\`, then store the file again with \`tas push <file>\`.` : '');
     } else if (chunks !== 0 || census || zero) {
         ui.done('Nothing wrong found');
     }
