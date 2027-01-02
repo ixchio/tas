@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-278%20passing-success" alt="278 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-303%20passing-success" alt="303 Tests Passing">
 </p>
 
 <p align="center">
@@ -203,6 +203,25 @@ TAS_DATA_DIR=~/.tas-new tas recover --token 123456:ABC...   # asks for your pass
 ```
 
 Each time TAS saves the index, Telegram leaves a small "pinned" line in the chat. That is expected, and pins never make a sound. `tas status` and `tas doctor` say whether the newest recovery point is pinned. A vault last saved by TAS 3.3 or older has nothing pinned until its next push or `tas index backup`, so keep its `config.json` until then. Some chats may refuse pins; TAS then says so and recovery needs `config.json` as before.
+
+### ⚡ Fast Transfers
+
+One connection to Telegram or a drive is often slower than your line, so TAS sends and fetches chunks several at a time. How many each storage takes at once:
+
+| | Uploading | Downloading |
+|---|---|---|
+| Telegram bot | 3 | 4 |
+| Google Drive | 3 | 4 |
+| OneDrive, Dropbox | 2 | 3 |
+| Bucket (S3) | 4 | 6 |
+| Folder | 1 | 2 |
+
+- **A push** sends a file's chunks together, each storage with its own crew, so a slow one never holds back a quick one. Each chunk is written down the moment it arrives, so a push that stops half way resumes from whatever had gone.
+- **A pull** fetches the next chunks while the first are being decrypted, within about 128 MB of memory, and hands them over in order. `tas mount` and share links read the same way.
+- **Telegram's rules stay.** Sends still start at least a second apart, and when Telegram asks to slow down (429) TAS waits as long as it said and sends one file at a time from then on. This is not a way around any limit, and extra bots are not used for speed.
+- **`--parallel n`** on `tas push`, `tas pull` and `tas resume` sets how many at once for each storage (1 to 16); `TAS_PARALLEL=n` does the same for everything, sync and mount included. `--parallel 1` is the old one-at-a-time way. A speed limit keeps a push to one chunk at a time. After a big transfer TAS says how many went together and how fast.
+
+How much faster depends on what is slow. If each connection is slow but your line has room (often so with Telegram and with far-away servers), a 45 MB file goes about twice as fast, and a large file up to the numbers above. If one chunk already fills your line, nothing changes and nothing gets slower. Measured against a fake server that gives each connection 1.4 MB/s up and 0.8 MB/s down: 35 s became 18 s for the push and 60 s became 26 s for the pull. Against one whose whole line is 1.4 MB/s up and 0.8 MB/s down, so that one chunk already fills it, nothing changed: 35 s and 60 s before, 35 s and 58 s after. Not yet measured against the real Telegram or Google.
 
 ### ☁️ Storage Beyond Telegram
 
@@ -449,7 +468,7 @@ Reliability mechanisms implemented by TAS (not an SLA):
 | Feature | Implementation |
 |---|---|
 | **Exponential Backoff** | Auto-retry with jitter on Telegram 429 errors and network timeouts |
-| **Rate Limiting** | One serialized send queue per configured bot within a TAS process; parallel TAS processes and Telegram's dynamic limits still apply |
+| **Rate Limiting** | A few sends may be on the way at once per bot (3 by default), but each starts at least a second after the one before, and a 429 makes TAS wait as long as Telegram asked and send one at a time; parallel TAS processes and Telegram's dynamic limits still apply |
 | **Integrity Verification** | Downloads are written to a private sibling file, SHA-256 verified, then atomically moved into place |
 | **Resume Uploads** | Network-stage chunks are persisted in SQLite; `tas sync start` resumes them automatically and `tas resume --yes` is available for scripts |
 | **Staging Cleanup** | Sync startup removes unreferenced TAS staging directories only after they are 24 hours old |
@@ -467,8 +486,8 @@ Reliability mechanisms implemented by TAS (not an SLA):
 
 ```bash
 tas init [--token T --chat ID --password PW]  # 🚀 Wizard, or fully non-interactive for CI/Docker
-tas push <files...>               # ⬆️  Encrypt + compress + upload (batch supported)
-tas pull <file|hash>              # ⬇️  Download + decrypt + verify
+tas push <files...> [--parallel n]  # ⬆️  Encrypt + compress + upload (batch supported; chunks go several at a time)
+tas pull <file|hash> [--parallel n] # ⬇️  Download + decrypt + verify (chunks are fetched ahead, several at a time)
 tas list [-l] [--json]            # 📋 List all stored files
 tas delete <file|hash>            # 🗑️  Remove, restorable while history is on (--hard erases it)
 tas restore <path> [--at <when>]  # 🕰️  Bring back a file or folder (-o downloads it instead)
@@ -638,7 +657,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 278 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
+npm test               # Run all 303 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 

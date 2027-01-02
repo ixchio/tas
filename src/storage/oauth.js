@@ -36,10 +36,17 @@ export class TokenSource {
         Object.assign(this, { tokenUrl, clientId, clientSecret, refreshToken, scope });
         this.accessToken = null;
         this.expiresAt = 0;
+        this.refreshing = null;
     }
 
     async token() {
         if (this.accessToken && Date.now() < this.expiresAt - 60_000) return this.accessToken;
+        // Chunks travel several at a time, so several ask at once: one refresh serves them all.
+        this.refreshing ??= this.refresh().finally(() => { this.refreshing = null; });
+        return this.refreshing;
+    }
+
+    async refresh() {
         const { response, json, text } = await postForm(this.tokenUrl, {
             grant_type: 'refresh_token',
             refresh_token: this.refreshToken,

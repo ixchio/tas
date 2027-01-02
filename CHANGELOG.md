@@ -2,6 +2,20 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.8.0] - 2027-01-02
+
+### Added — chunks travel several at a time
+- **Uploads send several chunks together.** Until now tas sent one chunk, waited for Telegram or the drive to answer, then sent the next. Each storage now has its own crew (Telegram 3, Google Drive 3, OneDrive and Dropbox 2, buckets 4, folders 1), so a slow storage never holds back a quick one. A chunk is written down in the index the moment it arrives, so a push that stops half way still resumes from whatever had gone (`tas resume` sends what is left the same way).
+- **Downloads fetch ahead.** The next chunks are on the way while the first ones are decrypted (Telegram 4, Google Drive 4, OneDrive and Dropbox 3, buckets 6, folders 2), within about 128 MB of memory, handed over in order. `tas pull`, `tas mount` and share links all use it, and a chunk that fails is reported when the reader reaches it, with nothing left running behind it.
+- **Telegram's rules stay.** A send may overlap others, but sends still START one at a time, at least a second apart. A 429 (flood control) makes every send wait as long as Telegram asked, and from then on files go one at a time. Text messages take their turn too.
+- **`--parallel n`** on `tas push`, `tas pull` and `tas resume` (1 to 16, for each storage), and `TAS_PARALLEL=n` for everything else. `--parallel 1` is the old one-at-a-time way. A speed limit still sends one chunk at a time.
+- **A line after a big transfer** says how many chunks went, how many at a time, and how fast.
+- Google Drive, OneDrive and Dropbox share one sign-in refresh between requests that ask at the same time, so six chunks on the way use one access token, not six.
+- A download is hashed while it is written, so a big file is no longer read a second time only to check it.
+- **303 passing tests**, 25 of them new: limits per storage, order, budget, failures and stops (up and down), Telegram's start spacing and flood rule, Drive with one token, a push and a pull against a fake server that is slow per connection, and a resumed upload.
+
+Measured against a fake Bot API that gives each connection 1.4 MB/s up and 0.8 MB/s down, with 150 ms per request (the speeds of a real 45 MB test: 34 s up, 58 s down): the same 45 MB file went from 35 s to 18 s up and from 60 s to 26 s down. Against a fake server whose whole line is 1.4 MB/s up and 0.8 MB/s down, so one chunk already fills it, nothing changed (35 s and 60 s before, 35 s and 58 s after). Not measured against the real Telegram or Google, so the gain on a real line depends on whether one connection or the whole line is the limit.
+
 ## [3.7.4] - 2027-01-02
 
 ### Added — renew a drive sign-in in place

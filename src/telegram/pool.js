@@ -9,6 +9,7 @@
 import crypto from 'crypto';
 import { TelegramClient } from './client.js';
 import { StorageClient, isTelegramBot } from '../storage/client.js';
+import { parallelFor, parseParallel } from '../utils/parallel.js';
 
 export const MULTI_BOT_WARNING =
     'Experimental: multiple bots do not guarantee extra quota, durability, ban avoidance, or Terms compliance. ' +
@@ -33,7 +34,11 @@ export function selectBotId(bots, routingKey, chunkIndex = 0) {
 }
 
 export class TelegramPool {
-    constructor(dataDir, bots) {
+    /**
+     * `parallel`: how many chunks each storage may have on the way at once (`--parallel`, or
+     * TAS_PARALLEL). Without it every kind of storage uses what suits it, see utils/parallel.js.
+     */
+    constructor(dataDir, bots, { parallel = null } = {}) {
         if (!Array.isArray(bots) || bots.length === 0) {
             throw new Error('No Telegram bots configured');
         }
@@ -42,6 +47,23 @@ export class TelegramPool {
         this.bots = bots;
         this.botById = new Map(bots.map(bot => [bot.id, bot]));
         this.clientPromises = new Map();
+        this.parallel = parallel || parseParallel(process.env.TAS_PARALLEL, 'TAS_PARALLEL');
+    }
+
+    /** How many chunks may be on the way to this bot or storage at the same time. */
+    uploadParallel(botId) {
+        return parallelFor('upload', this._entry(botId), this.parallel);
+    }
+
+    downloadParallel(botId) {
+        return parallelFor('download', this._entry(botId), this.parallel);
+    }
+
+    /** The configured entry for an id, or nothing (a bot that was removed still has chunks). */
+    _entry(botId) {
+        if (botId && this.botById.has(botId)) return this.botById.get(botId);
+        if (!botId && this.botById.has('primary')) return this.botById.get('primary');
+        return !botId && this.bots.length === 1 ? this.bots[0] : null;
     }
 
     async initialize({ includeDisabled = true } = {}) {
@@ -66,8 +88,9 @@ export class TelegramPool {
         if (!this.clientPromises.has(normalizedId)) {
             const bot = this.botById.get(normalizedId);
             const promise = (async () => {
-                if (!isTelegramBot(bot)) return new StorageClient(bot);
-                const client = new TelegramClient(this.dataDir);
+                const maxParallelSends = this.uploadParallel(normalizedId);
+                if (!isTelegramBot(bot)) return new StorageClient(bot, { maxParallelSends });
+                const client = new TelegramClient(this.dataDir, { maxParallelSends });
                 await client.initialize(bot.botToken, bot.customApiUrl || null);
                 client.setChatId(bot.chatId);
                 return client;

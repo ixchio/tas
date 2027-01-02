@@ -9,6 +9,11 @@
  *   api.url                      // pass as customApiUrl
  *   api.corrupt(messageId)       // flip a byte of a stored document
  *   api.forget(messageId)        // Telegram loses the file; the message is gone too
+ *
+ * To test transfers, it can behave like a slow link: `latencyMs` delays every request,
+ * `uploadBytesPerSecond` and `downloadBytesPerSecond` cap ONE connection (like a server that
+ * hands out a slice of bandwidth per request), and `api.peak('sendDocument' | 'file')` says
+ * how many of those were on the way at the same moment.
  */
 
 import http from 'node:http';
@@ -32,7 +37,25 @@ const bad = (res, code, description, extra = {}) => {
  * like the hosted API: documents over 50 MB are refused, and getFile refuses files
  * over 20 MiB.
  */
-export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = { id: 42, username: 'alice', first_name: 'Alice' }, local = false } = {}) {
+export async function startFakeBotApi({
+    bots = { '111:aaa': 'tas_bot' },
+    user = { id: 42, username: 'alice', first_name: 'Alice' },
+    local = false,
+    latencyMs = 0,
+    uploadBytesPerSecond = 0,
+    downloadBytesPerSecond = 0,
+    sharedUploadBytesPerSecond = 0,
+    sharedDownloadBytesPerSecond = 0
+} = {}) {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    // One line shared by every connection: each slice of data takes its turn on it.
+    const lines = { up: 0, down: 0 };
+    const onLine = (which, bytes, bytesPerSecond) => {
+        const now = Date.now();
+        const start = Math.max(now, lines[which]);
+        lines[which] = start + bytes * 1000 / bytesPerSecond;
+        return lines[which] - now;
+    };
     const localDir = local ? fs.mkdtempSync(path.join(os.tmpdir(), 'fake-local-api-')) : null;
     const state = {
         counter: 100,
@@ -42,17 +65,33 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
         texts: [],               // plain messages the bot sent
         updates: new Map(),      // token -> queued updates
         requests: [],
+        active: { sendDocument: 0, file: 0 },
+        peaks: { sendDocument: 0, file: 0 },
         down: false,             // when true, every request is dropped
         refusePins: false        // when true, pinChatMessage answers "not enough rights"
     };
     const usernameOf = token => bots[token];
 
     const server = http.createServer(async (req, res) => {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const body = Buffer.concat(chunks);
         const fileRoute = req.url.match(/^\/file\/bot([^/]+)\/(.+)$/);
         const apiRoute = req.url.match(/^\/bot([^/]+)\/([A-Za-z]+)$/);
+        const kind = fileRoute ? 'file' : apiRoute?.[2] === 'sendDocument' ? 'sendDocument' : null;
+        if (kind) {
+            state.active[kind]++;
+            state.peaks[kind] = Math.max(state.peaks[kind], state.active[kind]);
+            let counted = true;
+            const done = () => { if (counted) { counted = false; state.active[kind]--; } };
+            res.on('finish', done);
+            res.on('close', done);
+        }
+        if (latencyMs) await sleep(latencyMs);
+        const chunks = [];
+        for await (const chunk of req) {
+            chunks.push(chunk);
+            if (uploadBytesPerSecond) await sleep(chunk.length * 1000 / uploadBytesPerSecond);
+            if (sharedUploadBytesPerSecond) await sleep(onLine('up', chunk.length, sharedUploadBytesPerSecond));
+        }
+        const body = Buffer.concat(chunks);
         state.requests.push({ method: apiRoute?.[2] || 'file', url: req.url });
         if (state.down) return req.socket.destroy();
 
@@ -60,7 +99,15 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
             const file = [...state.files.values()].find(item => item.path === fileRoute[2] && item.token === fileRoute[1]);
             if (!file) return bad(res, 404, 'Not Found');
             res.setHeader('content-length', file.bytes.length);
-            return res.end(file.bytes);
+            if (!downloadBytesPerSecond && !sharedDownloadBytesPerSecond) return res.end(file.bytes);
+            const slice = 64 * 1024;
+            for (let at = 0; at < file.bytes.length; at += slice) {
+                const part = file.bytes.subarray(at, at + slice);
+                if (!res.write(part)) await new Promise(resolve => res.once('drain', resolve));
+                if (downloadBytesPerSecond) await sleep(part.length * 1000 / downloadBytesPerSecond);
+                if (sharedDownloadBytesPerSecond) await sleep(onLine('down', part.length, sharedDownloadBytesPerSecond));
+            }
+            return res.end();
         }
         if (!apiRoute) return bad(res, 404, 'Not Found');
         const [, token, method] = apiRoute;
@@ -160,6 +207,9 @@ export async function startFakeBotApi({ bots = { '111:aaa': 'tas_bot' }, user = 
         url: `http://127.0.0.1:${server.address().port}`,
         user,
         get requests() { return state.requests.map(request => request.method); },
+        /** The most uploads ('sendDocument') or downloads ('file') that were on the way at once. */
+        peak(kind) { return state.peaks[kind]; },
+        resetPeaks() { state.peaks.sendDocument = 0; state.peaks.file = 0; },
         clearRequests() { state.requests.length = 0; },
         /** What the chat's pinned message is right now (for one bot's chat, or any), or null. */
         pinnedMessage(chat = user.id, token = null) {

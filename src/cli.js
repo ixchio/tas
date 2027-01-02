@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { TelegramClient } from './telegram/client.js';
 import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
+import { parseParallel } from './utils/parallel.js';
 import { StorageClient, isTelegramBot, describeStorage, STORAGE_TYPES } from './storage/client.js';
 import { DRIVE_PROVIDERS } from './storage/drives.js';
 import { collectApp } from './storage/app-keys.js';
@@ -1191,13 +1192,37 @@ program
         }
     });
 
+/**
+ * `--parallel n` (or TAS_PARALLEL): how many chunks go at once. The pool reads it from the
+ * environment, so everything that moves chunks during this command obeys it.
+ */
+function useParallel(options) {
+    try {
+        const asked = parseParallel(options.parallel);
+        if (asked) process.env.TAS_PARALLEL = String(asked);
+        else parseParallel(process.env.TAS_PARALLEL, 'TAS_PARALLEL');
+    } catch (error) {
+        ui.fail(error.message);
+        process.exit(1);
+    }
+}
+
+/** One dim line after a big transfer: how many chunks, how many went at once, how fast. */
+function speedNote(verb, { chunks, parallel }, size, milliseconds) {
+    if (!(chunks > 1) || !(milliseconds > 0)) return;
+    const speed = `${ui.bytes(size / (milliseconds / 1000))}/s`;
+    ui.note(`${verb} ${ui.count(chunks, 'chunk')}${parallel > 1 ? `, up to ${parallel} at a time` : ''}, ${speed}`);
+}
+
 // ============== PUSH COMMAND ==============
 program
     .command('push <files...>')
     .description('Upload one or more files to Telegram storage')
     .option('-n, --name <name>', 'Custom name for the file (single-file uploads only)')
+    .option('--parallel <n>', 'Chunks sent at once, 1 to 16 (default: what each storage suits)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (files, options) => {
+        useParallel(options);
         if (files.length > 1 && options.name) {
             ui.fail('--name can only be used with a single file');
             process.exit(1);
@@ -1224,6 +1249,7 @@ program
                 if (!fs.statSync(file).isFile()) throw new Error('Not a file, skipped');
 
                 live = new ui.Live(options.name || path.basename(file));
+                const startedAt = Date.now();
                 const result = await processFile(file, {
                     password,
                     dataDir: DATA_DIR,
@@ -1241,6 +1267,7 @@ program
                     () => [`${ui.bytes(result.storedSize)} sealed`.padStart(15), took.padStart(6), shortHash(result.hash)],
                     { names }
                 );
+                if (files.length === 1) speedNote('sent', result, result.storedSize, Date.now() - startedAt);
                 succeeded++;
             } catch (err) {
                 live?.stop();
@@ -1270,8 +1297,10 @@ program
     .description('Download a file from Telegram storage (by filename or hash)')
     .option('-o, --output <path>', 'Output path for the file')
     .option('--at <when>', 'Download the file as it was then, e.g. "yesterday" or "2026-12-24 18:30"')
+    .option('--parallel <n>', 'Chunks fetched at once, 1 to 16 (default: what each storage suits)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .action(async (identifier, output, options) => {
+        useParallel(options);
         let live = null;
         try {
             const rawConfig = requireConfig(DATA_DIR);
@@ -1305,7 +1334,8 @@ program
 
             const outputPath = output || options.output || resolveLogicalPath(process.cwd(), fileRecord.filename);
             live = new ui.Live(path.basename(fileRecord.filename), { direction: 'open' });
-            await retrieveFile(fileRecord, {
+            const startedAt = Date.now();
+            const received = await retrieveFile(fileRecord, {
                 password,
                 dataDir: DATA_DIR,
                 outputPath,
@@ -1318,6 +1348,7 @@ program
 
             const took = live.stop();
             ui.files([fileRecord], () => [took]);
+            speedNote('received', received, received.size, Date.now() - startedAt);
             ui.note(`saved to ${outputPath}`);
 
         } catch (err) {
@@ -2791,10 +2822,12 @@ program
 program
     .command('resume')
     .description('Resume interrupted uploads')
+    .option('--parallel <n>', 'Chunks sent at once, 1 to 16 (default: what each storage suits)')
     .option('-p, --password <password>', 'Encryption password (uses TAS_PASSWORD env var if not provided)')
     .option('-y, --yes', 'Resume all pending uploads without prompting')
     .option('--clear', 'Clear pending uploads and staged files instead of resuming')
     .action(async (options) => {
+        useParallel(options);
         try {
             const db = new FileIndex(path.join(DATA_DIR, 'index.db'));
             db.init();

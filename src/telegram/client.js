@@ -17,6 +17,7 @@ import {
     retryAfterSeconds
 } from './network.js';
 import { notice } from '../utils/ui.js';
+import { Semaphore } from '../utils/parallel.js';
 
 const MAX_RETRIES = 5;
 const CONNECT_RETRIES = 3;
@@ -29,7 +30,7 @@ allowSlowConnections();
  * Retry an async function with exponential backoff + jitter when the network
  * or Telegram's servers fail. Respects retry_after on 429 (rate limit) errors.
  */
-async function withRetry(fn, label = 'operation', { retries = MAX_RETRIES, baseDelayMs = BASE_DELAY_MS } = {}) {
+async function withRetry(fn, label = 'operation', { retries = MAX_RETRIES, baseDelayMs = BASE_DELAY_MS, onWait = null } = {}) {
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
             return await fn();
@@ -44,20 +45,28 @@ async function withRetry(fn, label = 'operation', { retries = MAX_RETRIES, baseD
             const reason = networkErrorCode(err) || `HTTP ${httpStatus(err)}`;
             const sec = (delay / 1000).toFixed(1);
             notice(`${label} failed (${reason}). Trying again in ${sec}s, ${attempt + 1} of ${retries}`);
+            onWait?.(err, delay);
             await new Promise(r => setTimeout(r, delay));
         }
     }
 }
 
 export class TelegramClient {
-    constructor(dataDir, { retryDelayMs = BASE_DELAY_MS } = {}) {
+    /**
+     * `maxParallelSends`: how many files may be on the way at once. They still START one at a
+     * time, `sendSpacingMs` apart, which is what Telegram's one-message-a-second rule is about.
+     */
+    constructor(dataDir, { retryDelayMs = BASE_DELAY_MS, maxParallelSends = 3, sendSpacingMs = 1000 } = {}) {
         this.dataDir = dataDir;
         this.retryDelayMs = retryDelayMs;
+        this.sendSpacingMs = sendSpacingMs;
         this.bot = null;
         this.chatId = null;
         this.customApiUrl = null;
         this._lastSendTime = 0;
-        this._sendQueue = Promise.resolve();
+        this._pausedUntil = 0;
+        this._startTurn = Promise.resolve();
+        this._sends = new Semaphore(maxParallelSends);
     }
 
     /**
@@ -127,15 +136,41 @@ export class TelegramClient {
     }
 
     /**
-     * Rate-limit: ensure at least 1s between sends to same chat (Telegram limit)
+     * Rate-limit: ensure at least 1s between sends to same chat (Telegram limit), and that
+     * nothing starts while Telegram has asked everyone to wait.
      */
     async _rateLimit() {
-        const now = Date.now();
-        const elapsed = now - this._lastSendTime;
-        if (elapsed < 1000) {
-            await new Promise(r => setTimeout(r, 1000 - elapsed));
+        // Looks again after each wait: a 429 may have asked for a longer pause in the meantime.
+        for (;;) {
+            const now = Date.now();
+            const wait = Math.max(this._pausedUntil - now, this._lastSendTime + this.sendSpacingMs - now);
+            if (wait <= 0) break;
+            await new Promise(r => setTimeout(r, wait));
         }
         this._lastSendTime = Date.now();
+    }
+
+    /**
+     * Sends may overlap, but they start one at a time. Without this turn-taking, files that are
+     * sent together would all pass the timestamp check at once and burst the API.
+     */
+    _startSlot() {
+        const turn = this._startTurn.then(() => this._rateLimit());
+        this._startTurn = turn.catch(() => { });
+        return turn;
+    }
+
+    /**
+     * Telegram answered 429 (flood control). Everybody waits as long as it asked, and from here
+     * on files go one at a time.
+     */
+    _sawFloodWait(err, delayMs) {
+        if (retryAfterSeconds(err) === null) return;
+        this._pausedUntil = Math.max(this._pausedUntil, Date.now() + delayMs);
+        if (this._sends.limit > 1) {
+            this._sends.setLimit(1);
+            notice('Telegram asked to slow down, so files go one at a time from here');
+        }
     }
 
     /**
@@ -154,8 +189,8 @@ export class TelegramClient {
 
         const filename = path.basename(filePath);
 
-        const operation = async () => withRetry(async () => {
-            await this._rateLimit();
+        const operation = () => withRetry(async () => {
+            await this._startSlot();
 
             let fileStream = fs.createReadStream(filePath);
 
@@ -176,13 +211,14 @@ export class TelegramClient {
                 fileId: message.document.file_id,
                 timestamp: message.date
             };
-        }, `Upload ${filename}`, { baseDelayMs: this.retryDelayMs });
+        }, `Upload ${filename}`, {
+            baseDelayMs: this.retryDelayMs,
+            onWait: (err, delayMs) => this._sawFloodWait(err, delayMs)
+        });
 
-        // Serialize sends per bot/chat. Without a queue, concurrent sync
-        // workers all pass the timestamp check together and burst the API.
-        const queued = this._sendQueue.then(operation, operation);
-        this._sendQueue = queued.catch(() => { });
-        return queued;
+        // A few files may be on the way at once (a single connection is often slower than the
+        // line), but each one waits for its turn to start, see _startSlot.
+        return this._sends.run(operation);
     }
 
     /**
@@ -255,14 +291,16 @@ export class TelegramClient {
         if (!this.chatId) {
             throw new Error('Chat ID not set. Run init first.');
         }
-        const operation = async () => withRetry(async () => {
-            await this._rateLimit();
+        // A message counts toward the same one-a-second rule as a file, so it takes its turn too.
+        const operation = () => withRetry(async () => {
+            await this._startSlot();
             const message = await this.bot.sendMessage(this.chatId, text, { disable_notification: silent });
             return { messageId: message.message_id };
-        }, 'Send message', { baseDelayMs: this.retryDelayMs });
-        const queued = this._sendQueue.then(operation, operation);
-        this._sendQueue = queued.catch(() => { });
-        return queued;
+        }, 'Send message', {
+            baseDelayMs: this.retryDelayMs,
+            onWait: (err, delayMs) => this._sawFloodWait(err, delayMs)
+        });
+        return this._sends.run(operation);
     }
 
     /**

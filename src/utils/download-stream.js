@@ -8,9 +8,13 @@
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { parseHeader, HEADER_SIZE } from './chunker.js';
+import { createChunkReader } from './prefetch.js';
 
 /**
  * Create the download pipeline streams for a file stored in Telegram.
+ *
+ * Chunks are fetched a few at a time, ahead of the decryption, and handed over in order. How
+ * many at once depends on the storage (see utils/parallel.js); a client that cannot say gets one.
  *
  * @param {object} options
  * @param {object} options.client     – TelegramPool (or compatible single client)
@@ -19,9 +23,10 @@ import { parseHeader, HEADER_SIZE } from './chunker.js';
  * @param {object} options.compressor – Compressor instance
  * @param {function} [options.onChunkDownloaded] – Optional callback({ chunkIndex, totalChunks, bytesDownloaded, totalBytes })
  * @param {function} [options.onChunkData] – Optional callback({ chunk, data }) with each chunk's exact downloaded bytes
- * @returns {Promise<{ readable: Readable, header: object }>}
+ * @returns {Promise<{ readable: Readable, header: object, peak: function }>}
  *   readable: a stream of decrypted (and decompressed) file content
  *   header: parsed WAS1 header from the first chunk
+ *   peak: () => the most chunks that were on the way at the same moment
  */
 export async function createDownloadPipeline({ client, chunks, encryptor, compressor, onChunkDownloaded, onChunkData }) {
     if (chunks.length === 0) throw new Error('No chunks found');
@@ -29,12 +34,26 @@ export async function createDownloadPipeline({ client, chunks, encryptor, compre
     // Sort by chunk_index
     const sortedChunks = [...chunks].sort((a, b) => a.chunk_index - b.chunk_index);
 
-    // Download the first chunk to inspect the header
-    const firstChunkData = await client.downloadFile(
-        sortedChunks[0].file_telegram_id,
-        sortedChunks[0].bot_id || null
-    );
-    const header = parseHeader(firstChunkData);
+    const limitFor = chunk => (typeof client.downloadParallel === 'function' ? client.downloadParallel(chunk.bot_id || null) : 1);
+    const storages = new Map(sortedChunks.map(chunk => [chunk.bot_id || '', limitFor(chunk)]));
+    const reader = createChunkReader({
+        chunks: sortedChunks,
+        fetch: chunk => client.downloadFile(chunk.file_telegram_id, chunk.bot_id || null),
+        limitFor,
+        // Everything that can be on the way, and as much again waiting for the reader.
+        maxHeld: 2 * [...storages.values()].reduce((sum, limit) => sum + limit, 0)
+    });
+
+    // The first chunk tells how the rest is packed; the next ones are already coming.
+    let firstChunkData;
+    let header;
+    try {
+        firstChunkData = await reader.next();
+        header = parseHeader(firstChunkData);
+    } catch (error) {
+        reader.stop();
+        throw error;
+    }
 
     const decryptStream = encryptor.getDecryptStream();
     const decompressStream = compressor.getDecompressStream(header.compressed);
@@ -57,10 +76,7 @@ export async function createDownloadPipeline({ client, chunks, encryptor, compre
                     data = preloadedFirst;
                     preloadedFirst = null;
                 } else {
-                    data = await client.downloadFile(
-                        sortedChunks[currentIndex].file_telegram_id,
-                        sortedChunks[currentIndex].bot_id || null
-                    );
+                    data = await reader.next();
                 }
 
                 bytesDownloaded += data.length;
@@ -78,6 +94,11 @@ export async function createDownloadPipeline({ client, chunks, encryptor, compre
             } catch (err) {
                 this.destroy(err);
             }
+        },
+        destroy(error, callback) {
+            // Stopped early or failed: no more chunks should start.
+            reader.stop();
+            callback(error);
         }
     });
 
@@ -91,5 +112,5 @@ export async function createDownloadPipeline({ client, chunks, encryptor, compre
         if (!output.destroyed) output.destroy(err);
     });
 
-    return { readable: output, header };
+    return { readable: output, header, peak: () => reader.peak() };
 }
