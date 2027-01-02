@@ -2,6 +2,16 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.7.1] - 2027-01-02
+
+Found on a real vault that had been set up again with a new chat in October.
+
+### Fixed
+- **`tas drill` no longer mixes up two chunks with the same Telegram message number.** A vault set up again with another chat keeps its old rows, and message numbers start over in each chat, so two different chunks could share one number. The drill merged them, read the wrong one and reported a healthy file as "changed". It now leaves such chunks alone, says how many it skipped, and checks the readable one again as soon as the unreadable entry is removed.
+- **A chunk that was once marked gone is read again by the next drill** and the mark is cleared when its bytes come back, so one wrong "gone" no longer sticks for good.
+- **The advice for an unreadable file is now complete:** remove the entry with `tas rm --hard <file>`, then `tas push` it again. `tas push` says the same when it refuses a file that is already stored.
+- **259 passing tests**, 1 new, which fails without the fix.
+
 ## [3.7.0] - 2027-01-02
 
 The stored format did not change. A Drive, Dropbox or OneDrive file is a chunk's place like a bucket object: an ID in the index.

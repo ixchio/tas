@@ -118,7 +118,7 @@ async function readAndCompare(pool, chunk) {
  * the fingerprinted chunks nobody has drawn in this window.
  */
 export function chooseReads({ rows, windowStart, count, byteBudget = null, random }) {
-    const alive = rows.filter(row => row.file_telegram_id && !row.gone_at);
+    const alive = rows.filter(row => row.file_telegram_id && !row.gone_at && !row.ambiguous);
     const undrawn = alive.filter(row => isCounted(row, windowStart) && !(row.sampled_at >= windowStart));
     const unknown = alive.filter(row => !row.sha256);
     const reserve = unknown.length > 0 ? Math.ceil(count / 4) : 0;
@@ -182,8 +182,10 @@ export async function runDrill({
 
     // ---- biopsy ----
     let bytesRead = 0;
+    const allRows = db.listProofChunks();
+    result.ambiguousChunks = allRows.filter(row => row.ambiguous).length;
     if (count > 0) {
-        const rows = db.listProofChunks();
+        const rows = allRows.filter(row => !row.ambiguous);
         // Small vaults run out of chunks to draw long before the window ends: every chunk has been read
         // back once. The next drill then starts over, with whatever has a fingerprint by now, instead of
         // waiting for a month to pass.
@@ -193,7 +195,7 @@ export async function runDrill({
         }
         const { reads, undrawn, unknown } = chooseReads({ rows, windowStart, count, byteBudget, random });
         // Chunks that failed before are read again every time, so a repair shows.
-        const again = rows.filter(row => row.last_problem_at && !row.gone_at && row.file_telegram_id
+        const again = rows.filter(row => (row.last_problem_at || row.gone_at) && !row.ambiguous && row.file_telegram_id
             && !reads.some(read => read.bot === row.bot && read.message_id === row.message_id))
             .slice(0, MAX_RECHECKS)
             .map(row => ({ ...row, mode: 'recheck' }));
@@ -231,7 +233,7 @@ export async function runDrill({
 
     // ---- census ----
     if (withCensus) {
-        const rows = db.listProofChunks();
+        const rows = db.listProofChunks().filter(row => !row.ambiguous);
         const found = await runCensus({
             pool,
             chunks: rows,

@@ -66,7 +66,7 @@ export async function processFile(filePath, options) {
     const existingFile = db.findByExactName(filename);
     if (existingFile && existingFile.hash === hash) {
         db.close();
-        throw new Error('This logical path already contains the same file');
+        throw new Error('This logical path already contains the same file. If `tas drill` says it cannot be read, remove the entry with `tas rm --hard <file>` and push it again');
     }
     if (existingFile && !replaceExisting) {
         db.close();
