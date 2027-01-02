@@ -140,7 +140,8 @@ export function buildVaultConfig({ manifest, password, point, primary, extraBots
         createdAt: manifest.createdAt
     });
 
-    const primaryMeta = named(primary.info) || known.find(bot => bot.id === 'primary') || known[0] || null;
+    const telegramBots = known.filter(bot => !bot.type || bot.type === 'telegram');
+    const primaryMeta = named(primary.info) || telegramBots.find(bot => bot.id === 'primary') || telegramBots[0] || null;
     const primaryId = primaryMeta?.id || 'primary';
     const bots = [entry(primaryId, primary.token, primary.info, primary.chatId, primary.apiUrl || primaryMeta?.customApiUrl)];
     for (const extra of extraBots) {

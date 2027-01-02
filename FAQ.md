@@ -63,3 +63,7 @@ FUSE mounts are private to the mounting user by default. Add `user_allow_other` 
 ## Can I store bigger chunks than 19 MiB?
 
 Yes, with a local Telegram Bot API server that you run yourself (`telegram-bot-api --local`, from Telegram). Run `tas bot endpoint http://127.0.0.1:8081 --chunk-size 256M` and new files are cut into chunks of that size, up to 512 MiB, which means far fewer messages and calls. The trade: a file stored this way can only be read through a local Bot API server, because Telegram's hosted one hands out files up to 20 MB. TAS stores and returns a 21 MiB test file first, and refuses the setting if the server cannot. This has not been tried against a real Telegram server yet.
+
+## Can I add Google Drive or other cloud storage for more room?
+
+Yes, two ways. Any S3-compatible bucket (Google Cloud Storage, Backblaze B2, Cloudflare R2, Wasabi, AWS S3, MinIO): `tas bot add-storage s3 --endpoint <url> --bucket <name> --access-key <id>`. For Google Drive, OneDrive or Dropbox, point a folder at the directory their desktop app syncs: `tas bot add-storage folder --path ~/GoogleDrive/tas`. New chunks are then spread over Telegram and the extra storage, and every check and read goes to the right one. Buckets are paid storage, and none of this has been tried against a real service yet. The recovery point stays in Telegram, so on a new computer you run `tas recover` and then add the storage again.

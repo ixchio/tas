@@ -20,7 +20,7 @@ export const MAX_LOCAL_CHUNK_SIZE = 512 * 1024 * 1024;
  */
 export function effectiveChunkSize(bots) {
     const sizes = (bots || [])
-        .filter(bot => bot.enabled !== false)
+        .filter(bot => bot.enabled !== false && (!bot.type || bot.type === 'telegram'))
         .map(bot => (bot.customApiUrl && Number.isFinite(bot.chunkSize) && bot.chunkSize > MAX_CHUNK_SIZE)
             ? Math.min(Math.floor(bot.chunkSize), MAX_LOCAL_CHUNK_SIZE)
             : MAX_CHUNK_SIZE);

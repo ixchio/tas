@@ -99,11 +99,15 @@ export function validateConfig(config) {
         if (!bot.encryptedBotToken && !bot.botToken) {
             errors.push(`Missing token for bot ${bot.id || '(unknown)'}`);
         }
-        if (bot.botToken && !bot.botToken.includes(':')) {
+        const isStorage = bot.type && bot.type !== 'telegram';
+        if (isStorage && !bot.storage) {
+            errors.push(`Missing storage settings for ${bot.id || '(unknown)'}`);
+        }
+        if (!isStorage && bot.botToken && !bot.botToken.includes(':')) {
             errors.push(`Invalid token format for bot ${bot.id || '(unknown)'}`);
         }
-        if (bot.chatId === undefined || bot.chatId === null ||
-            (typeof bot.chatId !== 'number' && typeof bot.chatId !== 'string')) {
+        if (!isStorage && (bot.chatId === undefined || bot.chatId === null ||
+            (typeof bot.chatId !== 'number' && typeof bot.chatId !== 'string'))) {
             errors.push(`Missing or invalid chatId for bot ${bot.id || '(unknown)'}`);
         }
     }

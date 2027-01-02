@@ -8,6 +8,7 @@
 
 import crypto from 'crypto';
 import { TelegramClient } from './client.js';
+import { StorageClient, isTelegramBot } from '../storage/client.js';
 
 export const MULTI_BOT_WARNING =
     'Experimental: multiple bots do not guarantee extra quota, durability, ban avoidance, or Terms compliance. ' +
@@ -65,6 +66,7 @@ export class TelegramPool {
         if (!this.clientPromises.has(normalizedId)) {
             const bot = this.botById.get(normalizedId);
             const promise = (async () => {
+                if (!isTelegramBot(bot)) return new StorageClient(bot);
                 const client = new TelegramClient(this.dataDir);
                 await client.initialize(bot.botToken, bot.customApiUrl || null);
                 client.setChatId(bot.chatId);
