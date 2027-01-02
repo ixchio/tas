@@ -122,7 +122,11 @@ describe('The recovery point in the chat', () => {
         assert.equal(whole.fingerprints, 303);
         const size = pool.messages.get(Number(whole.messageId)).data.length;
 
-        const trimmed = await publish({ maxBytes: size - 1 });
+        // The manifest carries its own timestamp, and gzip gives a slightly different
+        // length for each one, so a limit of size - 1 would pass or fail by luck. The
+        // fingerprints are about 40% of this manifest, so 80% is well clear of the noise
+        // and still too small for the whole thing.
+        const trimmed = await publish({ maxBytes: Math.floor(size * 0.8) });
         assert.equal(trimmed.fingerprints, 0);
         assert.equal(trimmed.files, 303);
         const manifest = decodeManifest(pool.messages.get(Number(trimmed.messageId)).data, PASSWORD);
