@@ -11,6 +11,7 @@ import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
 import { StorageClient, isTelegramBot, describeStorage, STORAGE_TYPES } from './storage/client.js';
 import { DRIVE_PROVIDERS } from './storage/drives.js';
+import { collectApp } from './storage/app-keys.js';
 import { browserLogin, deviceLogin, pkceStart, pkceFinish } from './storage/oauth.js';
 import { Encryptor } from './crypto/encryption.js';
 import { Compressor } from './utils/compression.js';
@@ -455,6 +456,14 @@ botCmd
     .action(async (type, options) => {
         if (!STORAGE_TYPES.includes(type)) throw new Error(`Storage type must be ${STORAGE_TYPES.join(' or ')}`);
         const rawConfig = requireConfig(DATA_DIR);
+        // The app id and secret come first: they are checked before the password is asked.
+        const app = DRIVE_PROVIDERS[type]
+            ? await collectApp({
+                provider: DRIVE_PROVIDERS[type], options, env: process.env, interactive: Boolean(process.stdin.isTTY),
+                askText: (message, validate) => ask({ type: 'input', message, validate }),
+                askHidden: askSecret
+            })
+            : null;
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
 
         let storage;
@@ -475,10 +484,7 @@ botCmd
             credentials = JSON.stringify({ accessKeyId, secretAccessKey });
         } else if (DRIVE_PROVIDERS[type]) {
             const provider = DRIVE_PROVIDERS[type];
-            const clientId = options.clientId || process.env.TAS_CLIENT_ID;
-            const clientSecret = options.clientSecret || process.env.TAS_CLIENT_SECRET;
-            if (!clientId) throw new Error(`${provider.label} needs --client-id: the id of an app you register with ${provider.label} (see the README, "Storage Beyond Telegram")`);
-            if (provider.needsSecret && !clientSecret) throw new Error(`${provider.label} needs --client-secret as well`);
+            const { clientId, clientSecret } = app;
             storage = {
                 ...(options.apiBase ? { apiBase: options.apiBase.replace(/\/+$/, ''), ...(type === 'dropbox' ? { contentBase: options.apiBase.replace(/\/+$/, '') } : {}) } : {}),
                 ...(options.tokenUrl ? { tokenUrl: options.tokenUrl } : {})

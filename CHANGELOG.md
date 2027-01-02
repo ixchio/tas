@@ -2,6 +2,13 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.7.3] - 2027-01-02
+
+### Changed — `tas bot add-storage` asks for the app ID and secret itself
+- **No more shell tricks to hand tas the ID and secret.** When `--client-id` (or `--client-secret` for Google Drive) is missing and a person is at the keyboard, tas asks for it, and the secret stays hidden. Flags and `TAS_CLIENT_ID` and `TAS_CLIENT_SECRET` still work for scripts.
+- **A paste that slipped is caught at once.** A Google client ID ends with `.apps.googleusercontent.com`. If the ID slot holds something else, or the secret slot holds the ID, tas says so (and the question asks again) before the password is requested, where before it said "needs --client-id" after the password.
+- **271 passing tests**, 4 of them new.
+
 ## [3.7.2] - 2027-01-02
 
 ### Added — Browser sign-in for Google Drive, OneDrive and Dropbox

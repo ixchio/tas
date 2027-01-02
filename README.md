@@ -18,7 +18,7 @@
   <a href="https://github.com/ixchio/tas/network/members"><img src="https://img.shields.io/github/forks/ixchio/tas?style=social" alt="GitHub Forks"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen?logo=node.js" alt="Node.js >= 18">
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-blueviolet?logo=shield" alt="AES-256-GCM">
-  <img src="https://img.shields.io/badge/tests-267%20passing-success" alt="267 Tests Passing">
+  <img src="https://img.shields.io/badge/tests-271%20passing-success" alt="271 Tests Passing">
 </p>
 
 <p align="center">
@@ -210,7 +210,7 @@ Chunks can also go to Google Drive, Dropbox, OneDrive, a bucket or a folder, rou
 
 ```bash
 # Google Drive, OneDrive, Dropbox: sign in once, tas keeps only a token (encrypted with your password)
-tas bot add-storage gdrive   --client-id <id> --client-secret <secret>
+tas bot add-storage gdrive                       # asks for the client ID and secret (the secret stays hidden), then opens the sign-in
 tas bot add-storage onedrive --client-id <id>
 tas bot add-storage dropbox  --client-id <id>
 tas bot add-storage dropbox  --client-id <id> --login browser   # one click, once the redirect address below is registered
@@ -635,7 +635,7 @@ Use TAS only at your own risk, do not use multiple bots to evade limits, follow 
 git clone https://github.com/ixchio/tas
 cd tas && npm install
 
-npm test               # Run all 267 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
+npm test               # Run all 271 tests (crypto, history, paths, recovery, drills, downloads, FUSE, sync, shares)
 npm test -- --watch    # Watch mode for active development
 ```
 
