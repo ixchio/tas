@@ -7,6 +7,7 @@
 
 import { Command } from 'commander';
 import { TelegramClient } from './telegram/client.js';
+import { MAX_CHUNK_SIZE, MAX_LOCAL_CHUNK_SIZE } from './utils/chunker.js';
 import { TelegramPool, MULTI_BOT_WARNING } from './telegram/pool.js';
 import { Encryptor } from './crypto/encryption.js';
 import { Compressor } from './utils/compression.js';
@@ -44,6 +45,7 @@ import {
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { HOSTED_BOT_API_DOWNLOAD_LIMIT } from './utils/chunk-readability.js';
 import { clearPendingUploads, resumePendingUploads } from './uploads/resume.js';
 import { normalizeLogicalPath, resolveLogicalPath } from './utils/logical-path.js';
@@ -74,6 +76,7 @@ function migrateConfigToV3(rawConfig, password) {
         chatId: bot.chatId,
         username: bot.username,
         ...(bot.customApiUrl ? { customApiUrl: bot.customApiUrl } : {}),
+        ...(bot.chunkSize ? { chunkSize: bot.chunkSize } : {}),
         enabled: bot.enabled !== false,
         createdAt: bot.createdAt || new Date().toISOString()
     }));
@@ -521,36 +524,87 @@ botCmd
 
 botCmd
     .command('endpoint [url]')
-    .description('Configure a trusted local Bot API server for a bot')
+    .description('Configure a trusted local Bot API server for a bot, and optionally big chunks')
     .option('--bot <id>', 'Bot ID to configure', 'primary')
-    .option('--clear', 'Remove the custom endpoint')
+    .option('--clear', 'Remove the custom endpoint (and big chunks)')
+    .option('--chunk-size <size>', 'Store new chunks this big, e.g. 256M (needs a server started with --local; "default" goes back to 19M)')
     .option('-p, --password <password>', 'Vault password (or TAS_PASSWORD)')
     .action(async (url, options) => {
-        if (options.clear && url) throw new Error('Pass either an endpoint URL or --clear');
-        if (!options.clear && !url) throw new Error('Pass a Bot API URL or use --clear');
+        if (options.clear && (url || options.chunkSize)) throw new Error('Pass either an endpoint URL or --clear');
 
         const rawConfig = requireConfig(DATA_DIR);
         const password = await getAndVerifyPassword(options.password, DATA_DIR);
         const config = migrateConfigToV3(rawConfig, password);
         const bot = config.bots.find(entry => entry.id === options.bot);
         if (!bot) throw new Error(`Unknown bot ID: ${options.bot}`);
+        if (!options.clear && !url && !(options.chunkSize && bot.customApiUrl)) {
+            throw new Error('Pass a Bot API URL or use --clear');
+        }
 
         if (options.clear) {
+            const index = new FileIndex(path.join(DATA_DIR, 'index.db'));
+            index.init();
+            const oversized = index.db.prepare(
+                "SELECT COUNT(*) AS n FROM chunks WHERE COALESCE(bot_id, 'primary') = ? AND size > ?"
+            ).get(bot.id, MAX_CHUNK_SIZE + 64).n;
+            index.close();
             delete bot.customApiUrl;
+            delete bot.chunkSize;
             saveConfig(DATA_DIR, config);
             ui.done(`Bot API endpoint cleared for "${bot.id}"`);
+            if (oversized > 0) {
+                ui.warn(
+                    `${ui.count(oversized, 'big chunk')} can only be read through a local Bot API server`,
+                    'Telegram\'s own server hands out files up to 20 MB. Set the endpoint again to read them.'
+                );
+            }
             return;
         }
 
-        const customApiUrl = normalizeBotApiUrl(url);
+        const customApiUrl = url ? normalizeBotApiUrl(url) : bot.customApiUrl;
         const resolved = resolveConfig(rawConfig, password);
         const resolvedBot = resolved.bots.find(entry => entry.id === bot.id);
         const client = new TelegramClient(DATA_DIR);
         const info = await client.initialize(resolvedBot.botToken, customApiUrl);
 
+        let chunkSize = null;
+        if (options.chunkSize && options.chunkSize !== 'default') {
+            chunkSize = parseSize(options.chunkSize);
+            if (chunkSize <= MAX_CHUNK_SIZE || chunkSize > MAX_LOCAL_CHUNK_SIZE) {
+                throw new Error(`Chunks can be from ${Math.floor(MAX_CHUNK_SIZE / 1048576) + 1}M to ${MAX_LOCAL_CHUNK_SIZE / 1048576}M`);
+            }
+            // Prove the server takes and returns a file the hosted API would refuse
+            // before any chunk of that size is stored.
+            client.setChatId(bot.chatId);
+            const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-probe-'));
+            const probePath = path.join(probeDir, 'probe.bin');
+            try {
+                fs.writeFileSync(probePath, crypto.randomBytes(21 * 1024 * 1024));
+                const sent = await client.sendFile(probePath, 'tas:probe');
+                try {
+                    const back = await client.downloadFile(sent.fileId);
+                    if (back.length !== 21 * 1024 * 1024) throw new Error(`it returned ${back.length} bytes`);
+                } finally {
+                    await client.deleteMessage(sent.messageId).catch(() => { });
+                }
+            } catch (err) {
+                throw new Error(
+                    `The server did not take and return a 21 MiB file (${err.message}). ` +
+                    'Start telegram-bot-api with --local and run tas on the same computer (or a shared folder).'
+                );
+            } finally {
+                fs.rmSync(probeDir, { recursive: true, force: true });
+            }
+        }
+
         bot.customApiUrl = customApiUrl;
+        if (options.chunkSize === 'default') delete bot.chunkSize;
+        else if (chunkSize) bot.chunkSize = chunkSize;
         saveConfig(DATA_DIR, config);
         ui.done(`Local Bot API endpoint saved for "${bot.id}" (@${info.username})`);
+        if (chunkSize) {
+            ui.note(`New chunks will be up to ${Math.round(chunkSize / 1048576)} MiB. Files stored this way can only be read through a local Bot API server, and a pool uses its smallest chunk size.`);
+        }
     });
 
 // ============== REMOTE INDEX RECOVERY ==============

@@ -8,6 +8,25 @@
 
 export const MAX_CHUNK_SIZE = 19 * 1024 * 1024; // 19 MiB payload + 64-byte TAS header
 
+// A local Bot API server (`telegram-bot-api --local`) takes uploads up to 2000 MB
+// and has no download limit. TAS holds one chunk in memory while reading it, so a
+// bot may be set to at most this much.
+export const MAX_LOCAL_CHUNK_SIZE = 512 * 1024 * 1024;
+
+/**
+ * Payload size for new chunks. A bot on a local Bot API server may be set to a
+ * bigger `chunkSize`; the smallest enabled bot wins, because any bot in the pool
+ * may be handed any chunk of a file.
+ */
+export function effectiveChunkSize(bots) {
+    const sizes = (bots || [])
+        .filter(bot => bot.enabled !== false)
+        .map(bot => (bot.customApiUrl && Number.isFinite(bot.chunkSize) && bot.chunkSize > MAX_CHUNK_SIZE)
+            ? Math.min(Math.floor(bot.chunkSize), MAX_LOCAL_CHUNK_SIZE)
+            : MAX_CHUNK_SIZE);
+    return sizes.length ? Math.min(...sizes) : MAX_CHUNK_SIZE;
+}
+
 export class Chunker {
     /**
      * Split data into chunks if needed

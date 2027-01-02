@@ -191,6 +191,8 @@ export class TelegramClient {
      */
     async downloadFile(fileId) {
         return withRetry(async () => {
+            const local = await this._localFilePath(fileId);
+            if (local) return fs.promises.readFile(local);
             const fileStream = await this.bot.getFileStream(fileId);
 
             const chunks = [];
@@ -207,11 +209,30 @@ export class TelegramClient {
      */
     async downloadFileToPath(fileId, destPath) {
         return withRetry(async () => {
+            const local = await this._localFilePath(fileId);
+            if (local) {
+                await pipeline(fs.createReadStream(local), fs.createWriteStream(destPath));
+                return destPath;
+            }
             const fileStream = await this.bot.getFileStream(fileId);
             const writeStream = fs.createWriteStream(destPath);
             await pipeline(fileStream, writeStream);
             return destPath;
         }, `Download ${fileId.substring(0, 12)}...`, { baseDelayMs: this.retryDelayMs });
+    }
+
+    /**
+     * A Bot API server started with --local answers getFile with the absolute path
+     * of the file on its own disk instead of a URL path. When that path is readable
+     * from this computer, read the file directly. Returns null otherwise, and the
+     * normal download runs.
+     */
+    async _localFilePath(fileId) {
+        if (!this.customApiUrl) return null;
+        const info = await this.bot.getFile(fileId);
+        const filePath = info?.file_path;
+        if (typeof filePath === 'string' && path.isAbsolute(filePath) && fs.existsSync(filePath)) return filePath;
+        return null;
     }
 
     /**

@@ -51,6 +51,7 @@ describe('Custom Bot API endpoint', () => {
         assert.equal(payload.toString(), 'legacy payload');
         assert.deepEqual(local.requests, [
             '/bot123:test/getMe',
+            '/bot123:test/getFile', // asks first whether the server kept the file on a disk we can read
             '/bot123:test/getFile',
             '/file/bot123:test/legacy.bin'
         ]);

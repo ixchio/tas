@@ -9,7 +9,7 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { Encryptor, hashFile } from './crypto/encryption.js';
 import { Compressor, looksIncompressible } from './utils/compression.js';
-import { createHeader, HEADER_SIZE, MAX_CHUNK_SIZE } from './utils/chunker.js';
+import { createHeader, HEADER_SIZE, MAX_CHUNK_SIZE, effectiveChunkSize } from './utils/chunker.js';
 import { TelegramPool } from './telegram/pool.js';
 import { FileIndex } from './db/index.js';
 import { normalizeLogicalPath } from './utils/logical-path.js';
@@ -99,7 +99,9 @@ export async function processFile(filePath, options) {
     // resumption real: once network transfer starts, every remaining chunk is
     // already durable locally and every completed Telegram ID is in SQLite.
     const { Writable } = await import('stream');
-    let currentChunkBuffer = Buffer.alloc(0);
+    const chunkSize = effectiveChunkSize(config?.bots);
+    let pending = [];
+    let pendingLength = 0;
     let totalStoredSize = 0;
     const stagedChunks = [];
 
@@ -115,10 +117,16 @@ export async function processFile(filePath, options) {
     const chunkingStream = new Writable({
         write(chunk, encoding, callback) {
             try {
-                currentChunkBuffer = Buffer.concat([currentChunkBuffer, chunk]);
-                while (currentChunkBuffer.length >= TELEGRAM_CHUNK_SIZE) {
-                    stageChunk(currentChunkBuffer.subarray(0, TELEGRAM_CHUNK_SIZE));
-                    currentChunkBuffer = currentChunkBuffer.subarray(TELEGRAM_CHUNK_SIZE);
+                // Collect pieces and join once per chunk: joining on every write is
+                // quadratic, which a 512 MiB chunk would make very slow.
+                pending.push(chunk);
+                pendingLength += chunk.length;
+                while (pendingLength >= chunkSize) {
+                    const joined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLength);
+                    stageChunk(joined.subarray(0, chunkSize));
+                    const rest = joined.subarray(chunkSize);
+                    pending = rest.length ? [rest] : [];
+                    pendingLength = rest.length;
                 }
                 callback();
             } catch (error) {
@@ -127,7 +135,7 @@ export async function processFile(filePath, options) {
         },
         final(callback) {
             try {
-                if (currentChunkBuffer.length > 0 || stagedChunks.length === 0) stageChunk(currentChunkBuffer);
+                if (pendingLength > 0 || stagedChunks.length === 0) stageChunk(Buffer.concat(pending, pendingLength));
                 callback();
             } catch (error) {
                 callback(error);

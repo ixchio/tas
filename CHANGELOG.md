@@ -2,6 +2,20 @@
 
 All notable changes to TAS (Telegram as Storage) will be documented in this file.
 
+## [3.5.0] - 2027-01-02
+
+The stored format did not change: every chunk already records its own size, and a chunk's 64-byte header says only its place in the file. TAS 3.4 reads what 3.5 stores, as long as it is given the same local Bot API server.
+
+### Added — Big chunks through a local Bot API server
+- **`tas bot endpoint <url> --chunk-size 256M`** — a bot on a local Bot API server (`telegram-bot-api --local`, Telegram's own program) takes uploads up to 2000 MB and has no download limit, so new files can be cut into chunks of 20 MiB up to 512 MiB instead of 19 MiB. A 1.73 TB vault of about 87,000 chunks would be about 3,400 at 512 MiB, and every walk of the vault (`verify`, `drill --census`, a recovery point) has that many fewer calls. `--chunk-size default` goes back to 19 MiB for new files.
+- **A 21 MiB probe before anything is saved** — the command stores a 21 MiB file, gets it back, and deletes it. A server that would not return it is refused with a plain message, and nothing is saved.
+- **Local reads** — a server started with `--local` answers `getFile` with the path of the file on its own disk. TAS reads that path when it can, and downloads as before when it cannot.
+- **`tas bot endpoint --clear` says how many big chunks it leaves behind.** Telegram's hosted server hands out files only up to 20 MB, so those chunks can be read only through a local server. A pool uses the smallest chunk size of its enabled bots, and the recovery point stays under 19 MiB so that a bot token alone still finds it.
+- Staging an upload no longer joins the whole pending buffer on every write, which would have made big chunks slow.
+- **243 passing tests**, 6 of them new, against a fake Bot API that can behave like the hosted server or the local one.
+
+Not tried against a real local Bot API server or real Telegram: this needs `telegram-bot-api` running, and the cloud cannot reach Telegram.
+
 ## [3.4.0] - 2027-01-02
 
 Nothing about the stored format changed. TAS 3.3 lists, downloads, and verifies files that 3.4 uploaded, and rebuilds its index from a 3.4 recovery manifest.

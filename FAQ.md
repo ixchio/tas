@@ -59,3 +59,7 @@ Yes with current macFUSE, Xcode Command Line Tools, and a locally rebuilt native
 ## Why can I list a mount locally but not open its Samba share?
 
 FUSE mounts are private to the mounting user by default. Add `user_allow_other` to `/etc/fuse.conf`, then mount with `tas mount /mnt/tg-drive --allow-other`. TAS keeps this opt-in because it grants other local users and services access subject to Unix permissions. Version 3.0.3 also implements the filesystem statistics, directory handles, sync operations, and extended attributes expected by desktop and SMB clients.
+
+## Can I store bigger chunks than 19 MiB?
+
+Yes, with a local Telegram Bot API server that you run yourself (`telegram-bot-api --local`, from Telegram). Run `tas bot endpoint http://127.0.0.1:8081 --chunk-size 256M` and new files are cut into chunks of that size, up to 512 MiB, which means far fewer messages and calls. The trade: a file stored this way can only be read through a local Bot API server, because Telegram's hosted one hands out files up to 20 MB. TAS stores and returns a 21 MiB test file first, and refuses the setting if the server cannot. This has not been tried against a real Telegram server yet.
