@@ -9,7 +9,9 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - `src/telegram/client.js` — Telegram Bot API wrapper with retry + rate limiting
 - `src/telegram/network.js` — Classifies network failures vs rejected tokens; raises Node's 250 ms connect limit
 - `src/telegram/pool.js` — Stable multi-bot routing and per-bot ownership
-- `src/manifest.js` — Encrypted remote index backup/rebuild
+- `src/manifest.js` — Encrypted remote index backup/rebuild; the newest copy is pinned in the chat
+- `src/recover.js` — Rebuild a vault from a bot token and the password (pinned recovery point)
+- `src/proof/` — `tas drill`: chunk fingerprints, sampling windows and ledger (`drill.js`), exact upper bound on damaged chunks (`bound.js`), parallel census (`census.js`)
 - `src/crypto/encryption.js` — AES-256-GCM encryption with PBKDF2-SHA512 key derivation
 - `src/db/index.js` — SQLite (better-sqlite3) index for files, chunks, tags, sync, shares
 - `src/utils/` — Compression (gzip), 19MiB chunking, logical paths, progress bars, throttling, branding
@@ -31,8 +33,8 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 
 ## Testing
 - `npm test` runs all tests via `node --test tests/*.test.js`
-- 158 tests cover file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
-- Telegram network tests use local fakes; the suite never requires a live bot token
+- 237 tests cover chunk fingerprints, the drill's sampling statistics, recovery from a pinned message (fake Bot API over HTTP), a full push/drill/wipe/recover/pull run through the CLI, file history and past-state mounts, connection retries, bot token renewal, encryption, WAS1 headers, compression, modern macFUSE detection, desktop and SMB FUSE compatibility, nested FUSE paths (including 60k entries), legacy chunk recovery, local Bot API endpoints, schema migrations, multi-bot routing, automatic resume, interruptible scan startup, single-process sync ownership, atomic downloads, contained restore paths, password files, rate queues, manifests, uploads, tags, sync DB, and concurrent share limits
+- Telegram network tests use local fakes (`tests/helpers/fake-bot-api.js` speaks the Bot API over HTTP, `tests/helpers/memory-pool.js` is an in-memory pool); the suite never requires a live bot token
 
 ## Common Pitfalls
 - `findByName`/`findByHash` use LIKE queries — wildcards must be escaped
@@ -43,6 +45,11 @@ TAS (Telegram as Storage) is an experimental Node.js CLI that uses Telegram Bot 
 - macOS mount uses current macFUSE only after `src/fuse/macfuse.cjs` rebuilds the addon against the system library; `tas doctor` must pass a real smoke mount before use
 - Replacing, renaming or deleting a file must go through `supersedeFile`, `renameFile` or `retireFile`, and Telegram messages may only be deleted after `unreferencedChunks` — old versions and current files can share chunks
 - Disabled bots must remain configured while chunks or the remote manifest depend on them
+- A chunk's SHA-256 fingerprint is taken after the WAS1 header is patched with its index and total, never before. Fingerprints live in `chunk_checks`, keyed by (bot, message id), because chunk rows move between `chunks` and `version_chunks`
+- Only the drill's own random draws (`sampled_at`) count as proof. Downloads and `verify --deep` set `last_read_at` and learn fingerprints but are not a random sample. A fingerprint learned from a first read counts one day later
+- Anything `tas drill --notify` sends to Telegram carries counts only, never a file name. Telegram reads that message
+- `TAS_TMP_DIR` is removed by an upload as soon as it is empty, so code that puts a scratch folder there must create the parent first
+- The recovery point stays with one bot (`recoveryBotId` in `manifest.js`), so one token can find it; `tas recover` and the drill still try every bot they are given. `writeRemoteManifest` pins the new manifest, then unpins and deletes the previous one. Pinning is best effort: a chat that refuses pins still has its recovery point, and `config.remoteManifest.pinned` says which
 - Version in `src/utils/branding.js` must match `package.json` version
 - `Chunker` class in `chunker.js` is dead code — superseded by streaming chunker in `index.js`
 - `formatBytes` still has 3 implementations: `cli.js`, `branding.js` (as `formatSize`), `progress.js`

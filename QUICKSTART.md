@@ -10,7 +10,7 @@ tas init
 tas doctor --password "$TAS_PASSWORD"
 ```
 
-`tas init` creates config v3 in `~/.tas/config.json`, encrypts the bot token with your TAS password, and creates the local SQLite index. Keep `config.json` and the password separately; both are needed for remote-manifest recovery.
+`tas init` creates config v3 in `~/.tas/config.json`, encrypts the bot token with your TAS password, and creates the local SQLite index. Keep `config.json` and the password separately. Since 3.4 the newest recovery point is also pinned in your chat, so a bot token and the password are enough to rebuild the vault on a new computer with `tas recover`; `tas drill` shows that your files can still come back.
 
 ## Push, list, and pull
 

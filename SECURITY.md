@@ -46,7 +46,8 @@ We aim to respond within 48 hours and will work with you to understand and resol
 - **Provider/policy risk**: Telegram can limit or terminate bot/account access; multi-bot mode does not mitigate this
 - **Password storage**: Password hash is stored locally for verification (not the password itself)
 - **Metadata**: Filenames and sizes are stored in local SQLite (unencrypted locally)
-- **Recovery dependency**: Index rebuild requires config.json, password, manifest message, and its owning bot
+- **Recovery dependency**: Index rebuild requires config.json, password, manifest message, and its owning bot. Since 3.4 a bot token and the password can recover a vault whose newest recovery point is pinned in the chat (`tas recover`)
+- **Detection, not prevention**: `tas drill` notices changed or lost chunks by sampling and a census; it cannot bring a lost chunk back, and a sample cannot rule out damage it did not draw
 - **Legacy metadata**: TAS 2.x Telegram chunks/captions may contain filenames and original sizes
 - **Share server**: HTTP-only; file content is encrypted but share page metadata is not TLS-protected
 

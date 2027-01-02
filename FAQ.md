@@ -28,6 +28,14 @@ TAS uses client-side AES-256-GCM and has no hosted TAS service, but it is not a 
 
 Run `tas index rebuild`. It downloads and authenticates the latest encrypted remote manifest referenced by `config.json`. Recovery still requires the password, config pointer, owning bot, and manifest message.
 
+## What if the whole computer is lost, config included?
+
+Since TAS 3.4 the newest recovery manifest is pinned in your chat with the bot. On a new computer run `tas recover --token <bot token>` and type your password: TAS reads the pinned message, opens it, and writes a new `config.json` and `index.db`. If the vault used several bots, add `--more-token` for each; the recovery point is kept by one of them (the primary, unless you moved it) and TAS tries every token you give. A vault last saved by TAS 3.3 or older has nothing pinned until its next push or `tas index backup` (`tas status` says whether it is pinned), so keep its `config.json` until then.
+
+## How do I know my files can still come back?
+
+Run `tas drill`. It reads a random sample of chunks back from Telegram and compares each with the SHA-256 fingerprint taken when it was uploaded, then says how sure that makes you. `tas drill --census` asks Telegram whether it still knows every chunk, and `tas drill --from-zero` rebuilds the vault in a scratch folder from only a bot token and the password, and opens a file. None of this promises that Telegram keeps your files; it tells you what is true today. Chunks uploaded before 3.4 have no fingerprint yet: the drill learns some of them each time, and `tas verify --deep` learns them all.
+
 ## Do I need to run `tas resume` after every failed sync upload?
 
 No, since TAS 3.1. `tas sync start` resumes valid staged uploads before its initial scan and repairs the matching local sync state after completion. Damaged staging is reported without sending more chunks. Use `tas resume` for an interactive view, `tas resume --yes` for scripts, or `tas resume --clear` when you intentionally want to discard pending work.

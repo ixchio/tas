@@ -18,11 +18,12 @@ import { parseHeader, HEADER_SIZE } from './chunker.js';
  * @param {object} options.encryptor  – Encryptor instance
  * @param {object} options.compressor – Compressor instance
  * @param {function} [options.onChunkDownloaded] – Optional callback({ chunkIndex, totalChunks, bytesDownloaded, totalBytes })
+ * @param {function} [options.onChunkData] – Optional callback({ chunk, data }) with each chunk's exact downloaded bytes
  * @returns {Promise<{ readable: Readable, header: object }>}
  *   readable: a stream of decrypted (and decompressed) file content
  *   header: parsed WAS1 header from the first chunk
  */
-export async function createDownloadPipeline({ client, chunks, encryptor, compressor, onChunkDownloaded }) {
+export async function createDownloadPipeline({ client, chunks, encryptor, compressor, onChunkDownloaded, onChunkData }) {
     if (chunks.length === 0) throw new Error('No chunks found');
 
     // Sort by chunk_index
@@ -63,6 +64,7 @@ export async function createDownloadPipeline({ client, chunks, encryptor, compre
                 }
 
                 bytesDownloaded += data.length;
+                onChunkData?.({ chunk: sortedChunks[currentIndex], data });
                 onChunkDownloaded?.({
                     chunkIndex: currentIndex,
                     totalChunks: sortedChunks.length,

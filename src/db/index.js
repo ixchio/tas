@@ -170,8 +170,65 @@ export class FileIndex {
     if (!pendingUploadColumns.includes('compressed')) {
       this.db.exec('ALTER TABLE pending_uploads ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0');
     }
+    if (!pendingChunkColumns.includes('sha256')) {
+      this.db.exec('ALTER TABLE pending_chunks ADD COLUMN sha256 TEXT');
+    }
     this._removeLegacyPendingHashConstraint();
     this._createHistoryTables();
+    this._createProofTables();
+  }
+
+  /**
+   * What TAS knows about each chunk as Telegram keeps it. Keyed by bot and
+   * message, not by file, because a chunk row moves between a current file and
+   * its history without its Telegram message ever changing.
+   *
+   * sha256      fingerprint of the exact bytes sent to Telegram
+   * origin      how it was learned: upload (certain), file (a whole file came
+   *             back and its hash matched: certain), read (first look at a
+   *             chunk that was stored before fingerprints existed)
+   * sampled_*   the drill's random draws, the only reads that count as proof
+   * gone_at     Telegram no longer knows the file
+   */
+  _createProofTables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS chunk_checks (
+        bot TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sha256 TEXT,
+        size INTEGER,
+        origin TEXT,
+        first_seen_at TEXT NOT NULL,
+        fingerprinted_at TEXT,
+        last_read_at TEXT,
+        last_seen_at TEXT,
+        last_problem_at TEXT,
+        last_problem TEXT,
+        sampled_at TEXT,
+        sampled_ok INTEGER,
+        gone_at TEXT,
+        PRIMARY KEY (bot, message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS audits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        started_at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        population INTEGER NOT NULL DEFAULT 0,
+        probes INTEGER NOT NULL DEFAULT 0,
+        checked INTEGER NOT NULL DEFAULT 0,
+        problems INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        seconds REAL NOT NULL DEFAULT 0,
+        detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_audits_started ON audits(started_at);
+
+      CREATE TABLE IF NOT EXISTS proof_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
   }
 
   /**
@@ -839,7 +896,9 @@ export class FileIndex {
       // Extra keys: TAS 3.2 and older ignore them and still restore the files.
       versions: this.db.prepare('SELECT * FROM file_versions ORDER BY id').all(),
       versionChunks: this.db.prepare('SELECT * FROM version_chunks ORDER BY version_id, chunk_index').all(),
-      historyCompleteSince: this.getHistoryCompleteSince()
+      historyCompleteSince: this.getHistoryCompleteSince(),
+      // A fresh machine can check every chunk against these after a recovery.
+      fingerprints: this.exportFingerprints()
     };
     if (includeShares) manifest.shares = this.db.prepare('SELECT * FROM shares ORDER BY id').all();
     return manifest;
@@ -916,6 +975,7 @@ export class FileIndex {
         );
       }
       if (Array.isArray(manifest.versions)) this._importHistory(manifest);
+      if (Array.isArray(manifest.fingerprints)) this.importFingerprints(manifest.fingerprints);
     })();
   }
 
@@ -934,6 +994,256 @@ export class FileIndex {
     for (const version of manifest.versions) insertVersion.run(version);
     for (const chunk of manifest.versionChunks || []) insertVersionChunk.run(chunk);
     if (manifest.historyCompleteSince) this.setHistoryCompleteSince(manifest.historyCompleteSince);
+  }
+
+  // ============== PROOF METHODS ==============
+
+  /** Make sure every chunk that a current file or a kept version uses has a row. */
+  registerChunks(at = new Date().toISOString()) {
+    return this.db.prepare(`
+      INSERT OR IGNORE INTO chunk_checks (bot, message_id, first_seen_at)
+      SELECT bot, message_id, @at FROM (
+        SELECT COALESCE(bot_id, 'primary') AS bot, message_id FROM chunks
+        UNION
+        SELECT COALESCE(bot_id, 'primary'), message_id FROM version_chunks
+      )
+    `).run({ at }).changes;
+  }
+
+  /** Every chunk a file or kept version uses, once, with what is known about it. */
+  listProofChunks() {
+    return this.db.prepare(`
+      SELECT r.bot, r.raw_bot AS bot_id, r.message_id, r.file_telegram_id, r.size, r.current,
+             c.sha256, c.origin, c.first_seen_at, c.fingerprinted_at, c.last_read_at,
+             c.last_seen_at, c.last_problem_at, c.last_problem, c.sampled_at, c.sampled_ok, c.gone_at
+      FROM (
+        SELECT bot, MAX(raw_bot) AS raw_bot, message_id, MAX(file_telegram_id) AS file_telegram_id,
+               MAX(size) AS size, MAX(current) AS current
+        FROM (
+          SELECT COALESCE(bot_id, 'primary') AS bot, bot_id AS raw_bot, message_id, file_telegram_id, size, 1 AS current FROM chunks
+          UNION ALL
+          SELECT COALESCE(bot_id, 'primary'), bot_id, message_id, file_telegram_id, size, 0 FROM version_chunks
+        ) GROUP BY bot, message_id
+      ) r
+      LEFT JOIN chunk_checks c ON c.bot = r.bot AND c.message_id = r.message_id
+      ORDER BY r.bot, CAST(r.message_id AS INTEGER)
+    `).all();
+  }
+
+  /**
+   * How much of the vault the drill can vouch for in the window that began at
+   * `windowStart`. The population is every chunk that had a fingerprint then
+   * and that Telegram still knows; probed are the ones the drill drew at random
+   * since; failed are the draws whose bytes did not match.
+   */
+  proofCounts(windowStart) {
+    // A fingerprint learned from a first read only counts a day later: until then
+    // it is only what the same read returned, which proves nothing about change.
+    const mature = new Date(Date.parse(windowStart || '9999-01-01') - 86_400_000).toISOString();
+    return this.db.prepare(`
+      SELECT COUNT(*) AS total,
+             COALESCE(SUM(c.sha256 IS NOT NULL), 0) AS fingerprinted,
+             COALESCE(SUM(c.gone_at IS NOT NULL), 0) AS gone,
+             COALESCE(SUM(c.counted), 0) AS population,
+             COALESCE(SUM(c.counted AND c.sampled_at >= @ws), 0) AS probed,
+             COALESCE(SUM(c.counted AND c.sampled_at >= @ws AND c.sampled_ok = 0), 0) AS failed
+      FROM (
+        SELECT COALESCE(bot_id, 'primary') AS bot, message_id FROM chunks
+        UNION
+        SELECT COALESCE(bot_id, 'primary'), message_id FROM version_chunks
+      ) r
+      LEFT JOIN (
+        SELECT *, (sha256 IS NOT NULL AND gone_at IS NULL
+                   AND fingerprinted_at <= CASE WHEN origin = 'read' THEN @mature ELSE @ws END) AS counted
+        FROM chunk_checks
+      ) c ON c.bot = r.bot AND c.message_id = r.message_id
+    `).get({ ws: windowStart || '9999-01-01', mature });
+  }
+
+  /**
+   * Remember what a chunk's exact bytes hash to. A fingerprint taken at upload,
+   * or from a file that came back whole, is certain; one taken from a first
+   * read is only what Telegram returned that day. The more certain one wins.
+   * Returns new, learned, same, replaced or differs.
+   */
+  recordFingerprint({ bot, messageId, sha256, size, origin }, at = new Date().toISOString()) {
+    const rank = { upload: 3, file: 2, read: 1 };
+    const key = { bot: bot || 'primary', message_id: String(messageId) };
+    const row = this.db.prepare('SELECT sha256, origin FROM chunk_checks WHERE bot = @bot AND message_id = @message_id').get(key);
+    // A whole file that came back was read and matched just now.
+    const verified = origin === 'file' ? at : null;
+    if (!row) {
+      this.db.prepare(`
+        INSERT INTO chunk_checks (bot, message_id, sha256, size, origin, first_seen_at, fingerprinted_at, last_read_at)
+        VALUES (@bot, @message_id, @sha256, @size, @origin, @at, @at, @verified)
+      `).run({ ...key, sha256, size, origin, at, verified });
+      return 'new';
+    }
+    const update = this.db.prepare(`
+      UPDATE chunk_checks SET sha256 = @sha256, size = @size, origin = @origin, fingerprinted_at = @at,
+        last_read_at = COALESCE(@verified, last_read_at), last_problem_at = NULL, last_problem = NULL
+      WHERE bot = @bot AND message_id = @message_id
+    `);
+    if (!row.sha256) {
+      update.run({ ...key, sha256, size, origin, at, verified });
+      return 'learned';
+    }
+    if (row.sha256 === sha256) {
+      if ((rank[origin] || 0) > (rank[row.origin] || 0)) {
+        this.db.prepare('UPDATE chunk_checks SET origin = @origin WHERE bot = @bot AND message_id = @message_id')
+          .run({ ...key, origin });
+      }
+      if (verified) {
+        this.db.prepare('UPDATE chunk_checks SET last_read_at = @verified WHERE bot = @bot AND message_id = @message_id')
+          .run({ ...key, verified });
+      }
+      return 'same';
+    }
+    if ((rank[origin] || 0) > (rank[row.origin] || 0)) {
+      update.run({ ...key, sha256, size, origin, at, verified });
+      return 'replaced';
+    }
+    return 'differs';
+  }
+
+  /** Several fingerprints at once, in one transaction. */
+  recordFingerprints(items, at = new Date().toISOString()) {
+    const counts = {};
+    this.db.transaction(() => {
+      for (const item of items) {
+        const result = this.recordFingerprint(item, at);
+        counts[result] = (counts[result] || 0) + 1;
+      }
+    })();
+    return counts;
+  }
+
+  getChunkCheck(bot, messageId) {
+    return this.db.prepare('SELECT * FROM chunk_checks WHERE bot = ? AND message_id = ?').get(bot || 'primary', String(messageId));
+  }
+
+  /** A drill read this chunk and its bytes matched the fingerprint. */
+  markChunkVerified(bot, messageId, at, { sampled = false } = {}) {
+    this.db.prepare(`
+      UPDATE chunk_checks SET last_read_at = @at, last_problem_at = NULL, last_problem = NULL,
+        sampled_at = CASE WHEN @sampled THEN @at ELSE sampled_at END,
+        sampled_ok = CASE WHEN @sampled THEN 1 ELSE sampled_ok END
+      WHERE bot = @bot AND message_id = @message_id
+    `).run({ bot, message_id: String(messageId), at, sampled: sampled ? 1 : 0 });
+  }
+
+  /** A drill read this chunk and something was wrong with it. */
+  markChunkProblem(bot, messageId, problem, at, { sampled = false } = {}) {
+    this.db.prepare(`
+      UPDATE chunk_checks SET last_problem_at = @at, last_problem = @problem,
+        sampled_at = CASE WHEN @sampled THEN @at ELSE sampled_at END,
+        sampled_ok = CASE WHEN @sampled THEN 0 ELSE sampled_ok END
+      WHERE bot = @bot AND message_id = @message_id
+    `).run({ bot, message_id: String(messageId), problem, at, sampled: sampled ? 1 : 0 });
+  }
+
+  /** The census asked Telegram for this file: it is still there, or it is gone. */
+  markChunkSeen(bot, messageId, at, seen) {
+    this.db.prepare(`
+      UPDATE chunk_checks SET last_seen_at = CASE WHEN @seen THEN @at ELSE last_seen_at END,
+        gone_at = CASE WHEN @seen THEN NULL ELSE COALESCE(gone_at, @at) END
+      WHERE bot = @bot AND message_id = @message_id
+    `).run({ bot, message_id: String(messageId), at, seen: seen ? 1 : 0 });
+  }
+
+  /** Chunks a file or kept version uses that are known to be gone or to have changed. */
+  listProblemChunks() {
+    return this.db.prepare(`
+      SELECT c.bot, c.message_id, c.last_problem, c.last_problem_at, c.gone_at FROM chunk_checks c
+      WHERE (c.gone_at IS NOT NULL OR c.last_problem_at IS NOT NULL) AND (
+        EXISTS (SELECT 1 FROM chunks k WHERE k.message_id = c.message_id AND COALESCE(k.bot_id, 'primary') = c.bot)
+        OR EXISTS (SELECT 1 FROM version_chunks v WHERE v.message_id = c.message_id AND COALESCE(v.bot_id, 'primary') = c.bot)
+      )
+      ORDER BY c.bot, CAST(c.message_id AS INTEGER)
+    `).all();
+  }
+
+  /** The files, current or kept, that a chunk belongs to. */
+  filesUsingChunk(bot, messageId) {
+    return this.db.prepare(`
+      SELECT f.filename AS filename, 'current' AS kind FROM chunks c JOIN files f ON f.id = c.file_id
+      WHERE c.message_id = @message_id AND COALESCE(c.bot_id, 'primary') = @bot
+      UNION ALL
+      SELECT v.filename, 'kept' FROM version_chunks vc JOIN file_versions v ON v.id = vc.version_id
+      WHERE vc.message_id = @message_id AND COALESCE(vc.bot_id, 'primary') = @bot
+    `).all({ bot, message_id: String(messageId) });
+  }
+
+  getProofState(key) {
+    return this.db.prepare('SELECT value FROM proof_state WHERE key = ?').pluck().get(key) ?? null;
+  }
+
+  setProofState(key, value) {
+    this.db.prepare(`
+      INSERT INTO proof_state (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(key, String(value));
+  }
+
+  addAudit({ startedAt, kind, population = 0, probes = 0, checked = 0, problems = 0, bytes = 0, seconds = 0, detail = null }) {
+    return this.db.prepare(`
+      INSERT INTO audits (started_at, kind, population, probes, checked, problems, bytes, seconds, detail)
+      VALUES (@startedAt, @kind, @population, @probes, @checked, @problems, @bytes, @seconds, @detail)
+    `).run({
+      startedAt, kind, population, probes, checked, problems, bytes, seconds,
+      detail: detail === null ? null : JSON.stringify(detail)
+    }).lastInsertRowid;
+  }
+
+  /** Past drills, newest first. */
+  listAudits({ limit = 200, since = null } = {}) {
+    return this.db.prepare(`
+      SELECT * FROM audits WHERE @since IS NULL OR started_at >= @since
+      ORDER BY started_at DESC, id DESC LIMIT @limit
+    `).all({ limit, since }).map(row => ({ ...row, detail: row.detail ? JSON.parse(row.detail) : null }));
+  }
+
+  /** Fingerprints of chunks that a file or kept version still uses. */
+  exportFingerprints() {
+    return this.db.prepare(`
+      SELECT c.bot, c.message_id, c.sha256, c.size, c.origin, c.fingerprinted_at FROM chunk_checks c
+      WHERE c.sha256 IS NOT NULL AND (
+        EXISTS (SELECT 1 FROM chunks k WHERE k.message_id = c.message_id AND COALESCE(k.bot_id, 'primary') = c.bot)
+        OR EXISTS (SELECT 1 FROM version_chunks v WHERE v.message_id = c.message_id AND COALESCE(v.bot_id, 'primary') = c.bot)
+      )
+      ORDER BY c.bot, CAST(c.message_id AS INTEGER)
+    `).all();
+  }
+
+  /** Forget chunks that no file or kept version uses any more. */
+  pruneProofRows() {
+    return this.db.prepare(`
+      DELETE FROM chunk_checks WHERE NOT (
+        EXISTS (SELECT 1 FROM chunks k WHERE k.message_id = chunk_checks.message_id AND COALESCE(k.bot_id, 'primary') = chunk_checks.bot)
+        OR EXISTS (SELECT 1 FROM version_chunks v WHERE v.message_id = chunk_checks.message_id AND COALESCE(v.bot_id, 'primary') = chunk_checks.bot)
+      )
+    `).run().changes;
+  }
+
+  /** Fingerprints from a recovery manifest. What this index already knows wins. */
+  importFingerprints(rows) {
+    const insert = this.db.prepare(`
+      INSERT OR IGNORE INTO chunk_checks (bot, message_id, sha256, size, origin, first_seen_at, fingerprinted_at)
+      VALUES (@bot, @message_id, @sha256, @size, @origin, @at, @at)
+    `);
+    let imported = 0;
+    for (const row of rows) {
+      if (!row || typeof row.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.sha256)) continue;
+      imported += insert.run({
+        bot: row.bot || 'primary',
+        message_id: String(row.message_id),
+        sha256: row.sha256,
+        size: Number.isFinite(row.size) ? row.size : null,
+        origin: ['upload', 'file', 'read'].includes(row.origin) ? row.origin : 'read',
+        at: row.fingerprinted_at || new Date().toISOString()
+      }).changes;
+    }
+    return imported;
   }
 
   // ============== TAG METHODS ==============
@@ -1161,13 +1471,13 @@ export class FileIndex {
   /**
    * Mark chunk as uploaded
    */
-  markChunkUploaded(pendingId, chunkIndex, messageId, fileTelegramId, botId = null) {
+  markChunkUploaded(pendingId, chunkIndex, messageId, fileTelegramId, botId = null, sha256 = null) {
     const stmt = this.db.prepare(`
       UPDATE pending_chunks 
-      SET uploaded = 1, message_id = ?, file_telegram_id = ?, bot_id = ?
+      SET uploaded = 1, message_id = ?, file_telegram_id = ?, bot_id = ?, sha256 = ?
       WHERE pending_id = ? AND chunk_index = ? AND uploaded = 0
     `);
-    const result = stmt.run(messageId, fileTelegramId, botId, pendingId, chunkIndex);
+    const result = stmt.run(messageId, fileTelegramId, botId, sha256, pendingId, chunkIndex);
 
     // Update uploaded count
     if (result.changes > 0) this.db.prepare(`

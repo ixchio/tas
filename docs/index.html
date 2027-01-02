@@ -33,7 +33,7 @@
   <!-- HERO -->
   <section class="hero">
     <div class="w">
-      <p class="hero-sub">Open source · MIT · v3.3.0 · experimental</p>
+      <p class="hero-sub">Open source · MIT · v3.4.0 · experimental</p>
       <h1>Your files encrypted.<br>Transported through Telegram.<br>Indexed locally.</h1>
       <p class="hero-lead">TAS is an experimental local-first CLI with AES-256-GCM content encryption, resumable 19 MiB chunks, encrypted index recovery, native FUSE mount, sync, and multi-bot routing. It is not an unlimited-storage or durability service.</p>
       <div class="hero-actions">
@@ -127,7 +127,11 @@
         </div>
         <div class="feat-item">
           <h3>Integrity verification</h3>
-          <p>Every download verifies the SHA-256 hash against the original. <code>tas verify</code> checks all stored files at once. If Telegram lost or corrupted a message, you'll know immediately.</p>
+          <p>Every download verifies the SHA-256 hash against the original. <code>tas verify</code> asks Telegram about every chunk, and <code>tas verify --deep</code> downloads and hashes every file, so a lost message or changed bytes do not go unnoticed.</p>
+        </div>
+        <div class="feat-item">
+          <h3>Proof, not hope</h3>
+          <p>Every new chunk gets a SHA-256 fingerprint. <code>tas drill</code> reads a random sample back and says how sure that makes you that your files can still come out, and <code>tas recover</code> rebuilds the vault on a new computer from only a bot token and your password. Telegram can still remove data; TAS tells you what is true today.</p>
         </div>
         <div class="feat-item">
           <h3>Self-diagnostics</h3>

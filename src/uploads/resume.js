@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { FileIndex } from '../db/index.js';
+import { hashFile } from '../crypto/encryption.js';
 import { TelegramPool } from '../telegram/pool.js';
 import { backupRemoteManifest } from '../manifest.js';
 import { keepsHistory } from '../utils/history.js';
@@ -107,6 +108,8 @@ export async function resumePendingUploads(options) {
                     if (chunk.uploaded) continue;
 
                     onChunkStart?.(upload, chunk);
+                    // What these exact bytes hash to. `tas drill` compares Telegram's copy with it later.
+                    const fingerprint = await hashFile(chunk.chunk_path);
                     const result = await pool.sendFile(
                         chunk.chunk_path,
                         createChunkCaption(upload.id, chunk.chunk_index, upload.total_chunks),
@@ -122,7 +125,8 @@ export async function resumePendingUploads(options) {
                         chunk.chunk_index,
                         String(result.messageId),
                         result.fileId,
-                        result.botId
+                        result.botId,
+                        fingerprint
                     );
                     try { fs.unlinkSync(chunk.chunk_path); } catch { }
                 }
@@ -157,6 +161,15 @@ export async function resumePendingUploads(options) {
                             chunk.file_telegram_id,
                             chunk.bot_id || null
                         );
+                        if (chunk.sha256) {
+                            db.recordFingerprint({
+                                bot: chunk.bot_id || 'primary',
+                                messageId: chunk.message_id,
+                                sha256: chunk.sha256,
+                                size: chunk.size || 0,
+                                origin: 'upload'
+                            });
+                        }
                     }
                     if (existing) db.supersedeFile(existing.id, fileId, { keepHistory: keepsHistory(config) });
                     db.deletePendingUpload(upload.id);

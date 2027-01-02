@@ -85,6 +85,25 @@ export function when(date, now = new Date()) {
     return date.getFullYear() === now.getFullYear() ? `${day} ${time}` : `${day} ${date.getFullYear()}`;
 }
 
+/** "just now", "3 hours ago", "yesterday", "5 weeks ago". */
+export function ago(date, now = new Date()) {
+    const minutes = Math.max(0, Math.round((now - date) / 60_000));
+    if (minutes < 2) return 'just now';
+    if (minutes < 60) return `${minutes} minutes ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return hours === 1 ? 'an hour ago' : `${hours} hours ago`;
+    const days = Math.round(hours / 24);
+    if (days === 1) return 'yesterday';
+    if (days < 14) return `${days} days ago`;
+    if (days < 60) return `${Math.round(days / 7)} weeks ago`;
+    return `${Math.round(days / 30)} months ago`;
+}
+
+/** One cell per day: a block for a clean drill, a red one for a problem, a dot for no drill. */
+export const strip = states => states
+    .map(state => state === 'clean' ? '█' : state === 'problem' ? chalk.red('█') : chalk.dim('·'))
+    .join('');
+
 // ---------- seals ----------
 
 const digest = value => createHash('sha256').update(String(value)).digest();
